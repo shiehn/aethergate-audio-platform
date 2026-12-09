@@ -304,6 +304,30 @@ fn output_and_exclusive_mode_are_refused_before_anything_opens() {
 }
 
 #[test]
+fn the_current_settings_describe_the_endpoint_without_opening_it() {
+    let sim = Sim::new();
+    let host = HostOf::new(sim.clone());
+    let now = host
+        .current(&DeviceChoice::Default, Direction::Input)
+        .unwrap();
+    assert_eq!(
+        (now.shared_cycle, now.server_mediated),
+        (Some(false), Some(true)),
+        "enough to describe the endpoint without an open"
+    );
+    assert_eq!(sim.0.opens.load(Ordering::SeqCst), 0, "nothing was opened");
+    let (p, _) = rec();
+    let s = host.open(&input(), p).unwrap();
+    let g = s.granted();
+    assert_eq!(
+        (g.shared_cycle, g.server_mediated),
+        (now.shared_cycle, now.server_mediated),
+        "the same facts as an open"
+    );
+    s.close();
+}
+
+#[test]
 fn a_denied_microphone_is_refused_and_nothing_is_opened() {
     let sim = Sim::new();
     *sim.0.access.lock().unwrap() = MicrophoneAccess::Denied;

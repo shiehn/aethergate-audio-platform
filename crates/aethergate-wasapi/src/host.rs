@@ -190,6 +190,8 @@ impl<A: Api> Host for HostOf<A> {
         granted.latency.buffer_frames = Some(opened.buffer_frames);
         granted.latency.input_device_frames = Some(plan.period_frames);
         granted.server_mediated = Some(true);
+        // A shared-mode capture client runs on its own engine period, never in one IO cycle with an output.
+        granted.shared_cycle = Some(false);
         let runner = Runner::new(process, &granted, lock(&self.sink).clone());
         let (counters, stopped, poisoned, control) = (
             runner.counters(),
@@ -236,10 +238,11 @@ impl<A: Api> Host for HostOf<A> {
             },
         })?;
         let shape = self.api.shape(&id).map_err(host_error)?;
-        Ok(DeviceSettings::new(
-            shape.rate,
-            period_of(&shape),
-            shape.channels,
-        ))
+        // Said without opening, so a caller can describe the endpoint from this alone and never start the
+        // microphone to learn it: the same facts an open grants.
+        let mut s = DeviceSettings::new(shape.rate, period_of(&shape), shape.channels);
+        s.shared_cycle = Some(false);
+        s.server_mediated = Some(true);
+        Ok(s)
     }
 }
