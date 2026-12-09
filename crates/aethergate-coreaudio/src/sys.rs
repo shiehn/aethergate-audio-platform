@@ -648,9 +648,14 @@ impl Hal for CoreAudio {
         Ok(true)
     }
 
-    fn output_channel_name(&mut self, dev: DeviceId, channel: u32) -> Result<String, HalError> {
+    fn channel_name(
+        &mut self,
+        dev: DeviceId,
+        dir: Direction,
+        channel: u32,
+    ) -> Result<String, HalError> {
         // Element 0 is the main element, so channel `n` is element `n`.
-        match self.get_string_at(dev, OBJ_ELEMENT_NAME, SCOPE_OUTPUT, channel) {
+        match self.get_string_at(dev, OBJ_ELEMENT_NAME, scope(dir), channel) {
             // The device has no name for this channel: an ordinary answer, not an error.
             Err(HalError::Status { .. }) => Ok(String::new()),
             answer => answer,

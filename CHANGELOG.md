@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Input facts: `LatencyReport::input_safety_frames`, and `input_device_frames` no longer includes the safety offset (as
+  for output); `Granted::capture_time`, true where an input call's `IoTime::host_ns` is the device's own capture time
+  (CoreAudio); `DeviceSettings` carries the latency report and clock domain, read without opening (CoreAudio); and
+  CoreAudio names input channels as the device does. `Granted::shared_cycle`: `Some(true)` where an input and an output
+  on one device run in its one IO cycle (CoreAudio).
 - `Stream::ended_by`: the event that broke a stream's grant (a lost or changed device), recorded before the stream
   stops, so an app that finds the stream stopped reads the cause at once, even if the event itself was dropped.
 - `OpenError::RateNotSet`: an open that may configure the device could not write its sample rate (CoreAudio), so an app

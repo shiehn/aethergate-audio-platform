@@ -208,9 +208,12 @@ impl FakeHost {
                 output_safety_frames: None,
                 buffer_frames: Some(period),
                 input_device_frames: None,
+                input_safety_frames: None,
             },
             server_mediated: Some(false),
             clock_domain: None,
+            capture_time: false,
+            shared_cycle: None,
         })
     }
 
@@ -458,6 +461,8 @@ impl Offline {
             latency: LatencyReport::default(),
             server_mediated: Some(false),
             clock_domain: None,
+            capture_time: false,
+            shared_cycle: None,
         };
         Offline {
             runner: Runner::new(process, &granted, None),

@@ -258,8 +258,11 @@ pub struct LatencyReport {
     pub output_safety_frames: Option<u32>,
     /// The period the callback renders ahead.
     pub buffer_frames: Option<u32>,
-    /// Reported by the device for input (input has no measured latency).
+    /// Reported by the device for input (input has no measured latency): from the sound reaching the device to the
+    /// sample in the callback. It does not include the safety offset.
     pub input_device_frames: Option<u32>,
+    /// Reported by the device for input: its safety offset, beside [`Self::input_device_frames`].
+    pub input_safety_frames: Option<u32>,
 }
 
 /// What a device runs at now, read without opening it ([`crate::Host::current`]).
@@ -272,6 +275,11 @@ pub struct DeviceSettings {
     pub period_frames: u32,
     /// The channels, in the direction asked about.
     pub channels: u16,
+    /// The latency report, as an open would be granted it (`buffer_frames` the period). Empty from a backend that
+    /// reports it only at open.
+    pub latency: LatencyReport,
+    /// Its clock domain ([`Granted::clock_domain`]), when known without opening.
+    pub clock_domain: Option<u32>,
 }
 
 impl DeviceSettings {
@@ -281,6 +289,8 @@ impl DeviceSettings {
             rate,
             period_frames,
             channels,
+            latency: LatencyReport::default(),
+            clock_domain: None,
         }
     }
 }
@@ -319,6 +329,14 @@ pub struct Granted {
     pub server_mediated: Option<bool>,
     /// Streams with the same value run on one hardware clock and do not drift apart. `None` when not known.
     pub clock_domain: Option<u32>,
+    /// On an input stream: each call's [`IoTime::host_ns`] is when the device captured its first frame, on the host's
+    /// monotonic clock, as the device reports it (for a call the device gives no time for, when the call began).
+    /// `false`: the backend cannot say, and `host_ns` may be when the call began.
+    pub capture_time: bool,
+    /// `Some(true)` when an input and an output stream on this one device are called in the same IO cycle, on the
+    /// device's one IO thread, one after the other, so they share one rate, one period and one time budget; `None`
+    /// when not known (separate streams, each with its own cycle).
+    pub shared_cycle: Option<bool>,
 }
 
 impl Granted {
@@ -350,6 +368,8 @@ impl Granted {
             latency: LatencyReport::default(),
             server_mediated: None,
             clock_domain: None,
+            capture_time: false,
+            shared_cycle: None,
         }
     }
 }

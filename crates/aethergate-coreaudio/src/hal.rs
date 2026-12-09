@@ -206,8 +206,13 @@ pub(crate) trait Hal: Send {
     fn layout(&mut self, dev: DeviceId, dir: Direction) -> Result<Vec<u32>, HalError>;
     /// Whether every stream in this direction uses native packed 32-bit float samples.
     fn is_f32(&mut self, dev: DeviceId, dir: Direction) -> Result<bool, HalError>;
-    /// The name the device gives output channel `channel` (1-based), or "" when it gives none.
-    fn output_channel_name(&mut self, dev: DeviceId, channel: u32) -> Result<String, HalError>;
+    /// A channel's own name in a direction, counted from 1 (empty: the device has none).
+    fn channel_name(
+        &mut self,
+        dev: DeviceId,
+        dir: Direction,
+        channel: u32,
+    ) -> Result<String, HalError>;
     fn nominal_sample_rate(&mut self, dev: DeviceId) -> Result<f64, HalError>;
     /// The (minimum, maximum) ranges of the nominal rates the device supports, in Hz.
     fn available_nominal_sample_rates(
@@ -259,13 +264,19 @@ pub(crate) trait Hal: Send {
 pub(crate) fn channel_names(
     hal: &mut dyn Hal,
     dev: DeviceId,
+    dir: Direction,
     total: u32,
 ) -> Result<Vec<String>, HalError> {
+    let word = if dir == Direction::Input {
+        "Input"
+    } else {
+        "Output"
+    };
     (1..=total)
         .map(|n| {
-            let name = hal.output_channel_name(dev, n)?;
+            let name = hal.channel_name(dev, dir, n)?;
             Ok(if name.is_empty() {
-                format!("Output {n}")
+                format!("{word} {n}")
             } else {
                 name
             })

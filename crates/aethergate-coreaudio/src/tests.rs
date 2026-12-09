@@ -181,6 +181,12 @@ fn a_stream_reports_its_latency_and_closes_in_order() {
     let stream = fake.host().open(&output(), numbered()).unwrap();
     let g = stream.granted();
     assert_eq!((g.rate, g.period_frames, g.channels), (48_000, 128, 2));
+    assert!(!g.capture_time, "an output's time is when the call began");
+    assert_eq!(
+        g.shared_cycle,
+        Some(true),
+        "one IO cycle for the device's streams"
+    );
     let l = g.latency;
     assert_eq!(
         (
@@ -528,8 +534,17 @@ fn an_input_gives_its_channels_times_and_latency() {
         let stream = fake.host().open(&req, Box::new(kept.clone())).unwrap();
         let l = stream.granted().latency;
         assert_eq!(
-            (l.input_device_frames, l.output_device_frames),
-            (Some(31 + 17 + 9), None)
+            (
+                l.input_device_frames,
+                l.input_safety_frames,
+                l.output_device_frames
+            ),
+            (Some(31 + 9), Some(17), None),
+            "device and stream latency, the safety offset apart"
+        );
+        assert!(
+            stream.granted().capture_time,
+            "the device's own capture time"
         );
         assert_eq!(stream.granted().clock_domain, None, "0 means unknown");
         wait("three blocks", || kept.0.lock().unwrap().len() >= 3);
@@ -832,6 +847,12 @@ fn channels_are_named_by_the_device_or_numbered() {
         host.channel_names(&mic, Direction::Input).unwrap(),
         ["Input 1"]
     );
+    fake.mic(|d| (d.inputs, d.input_channel_names) = (vec![2], vec!["Front".into()]));
+    assert_eq!(
+        host.channel_names(&mic, Direction::Input).unwrap(),
+        ["Front", "Input 2"],
+        "the device's own input names, numbered where it has none"
+    );
     let none = DeviceId("sim-none".into());
     assert!(matches!(
         host.channel_names(&none, Direction::Output),
@@ -882,6 +903,43 @@ fn at_most_takes_the_devices_own_value_or_refuses_above_it() {
         Err(OpenError::Unsupported { .. })
     ));
     assert!(fake.writes().is_empty(), "nothing is written to the device");
+}
+
+#[test]
+fn current_reads_the_latency_and_clock_domain_without_opening() {
+    let fake = Fake::new();
+    let host = fake.host();
+    let out = host
+        .current(&DeviceChoice::Default, Direction::Output)
+        .unwrap();
+    let l = out.latency;
+    assert_eq!(
+        (
+            l.output_device_frames,
+            l.output_safety_frames,
+            l.buffer_frames,
+            out.clock_domain
+        ),
+        (Some(31 + 9), Some(17), Some(128), Some(5))
+    );
+    let mic = host
+        .current(&DeviceChoice::Default, Direction::Input)
+        .unwrap();
+    let l = mic.latency;
+    assert_eq!(
+        (
+            l.input_device_frames,
+            l.input_safety_frames,
+            mic.clock_domain
+        ),
+        (Some(31 + 9), Some(17), None),
+        "0 is an unknown domain"
+    );
+    assert!(
+        fake.sim.calls().is_empty(),
+        "nothing was opened: {:?}",
+        fake.sim.calls()
+    );
 }
 
 /// Events until `want`, or a panic after ten seconds.

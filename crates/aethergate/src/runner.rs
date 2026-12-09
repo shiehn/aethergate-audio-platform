@@ -337,6 +337,8 @@ mod tests {
             latency: LatencyReport::default(),
             server_mediated: None,
             clock_domain: None,
+            capture_time: false,
+            shared_cycle: None,
         }
     }
 

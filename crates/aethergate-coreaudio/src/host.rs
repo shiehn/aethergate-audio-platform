@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use aethergate::runner::{Runner, RunnerControl};
 use aethergate::{
     Change, Configure, Counters, DeviceChoice, DeviceId, DeviceInfo, DeviceSettings, Direction,
-    Event, EventSink, Granted, Host, HostError, Mode, OpenError, OpenRequest, Process, RoleReport,
-    SampleFormat, Stream, Terminal, Transport, Want, Watch, below_floor,
+    Event, EventSink, Granted, Host, HostError, LatencyReport, Mode, OpenError, OpenRequest,
+    Process, RoleReport, SampleFormat, Stream, Terminal, Transport, Want, Watch, below_floor,
 };
 
 use crate::callback::Callback;
@@ -62,6 +62,22 @@ fn open_error(e: HalError) -> OpenError {
 /// Told once for an output: in [`Granted::fallback`], or later as a [`Change::Other`].
 const INPUTS_ON: &str =
     "the device's inputs could not be switched off, so macOS may ask for the microphone";
+
+/// A direction's latency report from the device's terms: device and stream latency, the safety offset apart, and the
+/// period as the buffer.
+fn latency_report(l: hal::Latency, direction: Direction, block: u32) -> LatencyReport {
+    let mut r = LatencyReport::default();
+    r.buffer_frames = Some(block);
+    let device_frames = l.device.saturating_add(l.stream);
+    if direction == Direction::Input {
+        r.input_device_frames = Some(device_frames);
+        r.input_safety_frames = Some(l.safety_offset);
+    } else {
+        r.output_device_frames = Some(device_frames);
+        r.output_safety_frames = Some(l.safety_offset);
+    }
+    r
+}
 
 fn unsupported(what: impl Into<String>) -> OpenError {
     OpenError::Unsupported { what: what.into() }
@@ -118,7 +134,7 @@ impl CoreAudioHost {
             .map_err(host_error)?
             .ok_or(HostError::NoSuchDevice)?;
         let total = channels(hal, dev, Direction::Output).map_err(host_error)?;
-        hal::channel_names(hal, dev, total).map_err(host_error)
+        hal::channel_names(hal, dev, Direction::Output, total).map_err(host_error)
     }
 }
 
@@ -323,10 +339,7 @@ impl Host for CoreAudioHost {
             .map_err(host_error)?
             .ok_or(HostError::NoSuchDevice)?;
         let total = channels(hal, dev, direction).map_err(host_error)?;
-        if direction == Direction::Input {
-            return Ok((1..=total).map(|n| format!("Input {n}")).collect());
-        }
-        hal::channel_names(hal, dev, total).map_err(host_error)
+        hal::channel_names(hal, dev, direction, total).map_err(host_error)
     }
 
     fn current(
@@ -343,11 +356,15 @@ impl Host for CoreAudioHost {
         let rate = hal.nominal_sample_rate(dev).map_err(host_error)?.round() as u32;
         let block = hal.buffer_frame_size(dev).map_err(host_error)?;
         let total = channels(hal, dev, direction).map_err(host_error)?;
-        Ok(DeviceSettings::new(
-            rate,
+        let mut settings =
+            DeviceSettings::new(rate, block, u16::try_from(total).unwrap_or(u16::MAX));
+        settings.latency = latency_report(
+            hal.latency(dev, direction).unwrap_or_default(),
+            direction,
             block,
-            u16::try_from(total).unwrap_or(u16::MAX),
-        ))
+        );
+        settings.clock_domain = hal.clock_domain(dev).ok().filter(|d| *d != 0);
+        Ok(settings)
     }
 
     fn open(&self, req: &OpenRequest, process: Box<dyn Process>) -> Result<Stream, OpenError> {
@@ -555,16 +572,13 @@ impl CoreAudioHost {
             by: "CoreAudio's own IO thread".into(),
         };
         granted.latency.buffer_frames = Some(block);
-        let device_frames = latency.device.saturating_add(latency.stream);
-        if plan.direction == Direction::Input {
-            granted.latency.input_device_frames =
-                Some(device_frames.saturating_add(latency.safety_offset));
-        } else {
-            granted.latency.output_device_frames = Some(device_frames);
-            granted.latency.output_safety_frames = Some(latency.safety_offset);
-        }
+        granted.latency = latency_report(latency, plan.direction, block);
         granted.clock_domain = hal.clock_domain(dev).ok().filter(|d| *d != 0);
         granted.server_mediated = Some(false);
+        // The callback stamps an input call with the device's own capture time (`callback.rs`).
+        granted.capture_time = plan.direction == Direction::Input;
+        // A device's IOProcs, input and output, run in its one IO cycle on its one IO thread.
+        granted.shared_cycle = Some(true);
 
         let runner = Runner::new(process, &granted, lock(&self.shared.sink).clone());
         let (counters, stopped, poisoned) =

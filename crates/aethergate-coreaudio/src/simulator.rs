@@ -83,6 +83,8 @@ pub struct SimDevice {
     pub rate_fixed: bool,
     /// Its own names for its output channels, the first channel first. A missing or empty name has none.
     pub channel_names: Vec<String>,
+    /// Its own names for its input channels, likewise.
+    pub input_channel_names: Vec<String>,
     /// Its latency in frames, in either direction.
     pub latency_frames: u32,
     /// Its safety offset in frames, in either direction.
@@ -120,6 +122,7 @@ impl SimDevice {
             alive: true,
             rate_fixed: false,
             channel_names: Vec::new(),
+            input_channel_names: Vec::new(),
             latency_frames: 0,
             safety_offset_frames: 0,
             stream_latency_frames: 0,
@@ -686,15 +689,21 @@ impl Hal for SimHal {
     fn is_f32(&mut self, dev: hal::DeviceId, _: Direction) -> Result<bool, HalError> {
         self.read(dev, |d| d.float)
     }
-    fn output_channel_name(
+    fn channel_name(
         &mut self,
         dev: hal::DeviceId,
+        dir: Direction,
         channel: u32,
     ) -> Result<String, HalError> {
         self.read(dev, |d| {
+            let names = if dir == Direction::Input {
+                &d.input_channel_names
+            } else {
+                &d.channel_names
+            };
             channel
                 .checked_sub(1)
-                .and_then(|i| d.channel_names.get(i as usize))
+                .and_then(|i| names.get(i as usize))
                 .cloned()
                 .unwrap_or_default()
         })
