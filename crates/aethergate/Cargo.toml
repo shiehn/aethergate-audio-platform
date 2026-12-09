@@ -1,0 +1,29 @@
+[package]
+name = "aethergate"
+description = "The audio device layer's portable surface: the Host / Process / Stream traits, their types, counters and typed errors, the callback runner every backend shares, a scripted fake device and an offline renderer; no OS code, no unsafe code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+runecraft-core.workspace = true
+
+# The allocation guard in test builds dies with `_exit` instead of aborting (tests/panic_under_guard.rs).
+[dev-dependencies]
+runecraft-rt = { workspace = true, features = ["lab-death"] }
+
+# Mutation checks (never in a normal build; apply via RUSTFLAGS in a separate target dir):
+# - mutant_runner_no_poison: a panic does not poison the stream; runner::tests' poisoning test must fail.
+# - mutant_runner_no_split: an oversized call reaches process whole; the split test must fail.
+# - mutant_runner_break_not_stopped: a broken grant keeps calling process; the break test must fail.
+# - mutant_hook_stays_realtime: the panic hook keeps the realtime scope; tests/panic_under_guard.rs dies in the
+#   allocation guard instead of poisoning the stream.
+# - mutant_runner_interrupt_still_calls: the runner keeps calling process while interrupted; the interruption test
+#   must fail.
+# - mutant_prefer_below_floor_refused: a Prefer below the floor is refused instead of falling back; the contract's
+#   negotiation check must fail.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_runner_no_poison)", "cfg(mutant_runner_no_split)", "cfg(mutant_runner_break_not_stopped)", "cfg(mutant_runner_interrupt_still_calls)", "cfg(mutant_prefer_below_floor_refused)", "cfg(mutant_hook_stays_realtime)"] }

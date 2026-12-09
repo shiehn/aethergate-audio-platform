@@ -1,0 +1,459 @@
+//! The headless devices: [`FakeHost`] (a scripted host whose streams run on a timer thread, or are driven by the
+//! test with [`FakeDriver::tick`]) and [`Offline`] (no device and no thread: a pull on the caller's thread). Every
+//! backend's contract test runs on these, on every OS (everything must run headless).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::runner::{Runner, RunnerControl};
+use crate::{
+    Change, Configure, DeviceChoice, DeviceId, DeviceInfo, DeviceSettings, Direction, Event,
+    EventSink, Granted, Host, HostError, Interruption, IoTime, LatencyReport, Mode, OpenError,
+    OpenRequest, Process, RoleReport, SampleFormat, Stream, ThreadClass, Transport, Want, Watch,
+};
+
+/// What a [`FakeHost`] offers and refuses.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Script {
+    /// The devices it lists.
+    pub devices: Vec<DeviceInfo>,
+    /// The grant for `Any`: rate, period frames, channels.
+    pub defaults: (u32, u32, u16),
+    /// An exclusive open is refused as busy.
+    pub exclusive_busy: bool,
+}
+
+impl Default for Script {
+    fn default() -> Script {
+        let mut out = DeviceInfo::new(
+            DeviceId("fake-out".into()),
+            "Fake output",
+            vec![Direction::Output],
+        );
+        out.output_channels = Some(2);
+        out.rates = vec![44_100, 48_000, 96_000];
+        out.is_default = true;
+        out.transport = Transport::Virtual;
+        let mut inp = DeviceInfo::new(
+            DeviceId("fake-in".into()),
+            "Fake input",
+            vec![Direction::Input],
+        );
+        inp.input_channels = Some(2);
+        inp.rates = vec![44_100, 48_000, 96_000];
+        inp.is_default = true;
+        inp.transport = Transport::Virtual;
+        Script {
+            devices: vec![out, inp],
+            defaults: (48_000, 256, 2),
+            exclusive_busy: false,
+        }
+    }
+}
+
+impl Script {
+    /// The default script, with exclusive opens refused as busy (or not).
+    pub fn with_exclusive_busy(mut self, busy: bool) -> Script {
+        self.exclusive_busy = busy;
+        self
+    }
+}
+
+/// A scripted host. [`Host::open`] runs the stream on a clocked thread (the timer mode, today's dummy device);
+/// [`FakeHost::open_manual`] hands the test a [`FakeDriver`] that calls `process` on the test's thread.
+#[derive(Debug, Default)]
+pub struct FakeHost {
+    script: Script,
+    sink: Arc<Mutex<Option<EventSink>>>,
+}
+
+impl FakeHost {
+    /// A host with this script.
+    pub fn new(script: Script) -> FakeHost {
+        FakeHost {
+            script,
+            sink: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Post `e` to the current watcher, as a backend's notifier thread would (a test's hot-plug).
+    pub fn post(&self, e: Event) -> bool {
+        self.sink
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.post(e))
+    }
+
+    fn grant(&self, req: &OpenRequest) -> Result<Granted, OpenError> {
+        let dev = match &req.device {
+            DeviceChoice::Default => self
+                .script
+                .devices
+                .iter()
+                .find(|d| d.is_default && d.directions.contains(&req.direction))
+                .ok_or(OpenError::NoDevice)?,
+            DeviceChoice::Id(id) => self
+                .script
+                .devices
+                .iter()
+                .find(|d| &d.id == id && d.directions.contains(&req.direction))
+                .ok_or(OpenError::NoSuchDevice)?,
+        };
+        if req.mode == Mode::Exclusive && self.script.exclusive_busy {
+            return Err(OpenError::Busy { pid: None });
+        }
+        // The fake device runs at its script's default rate (`r0`): another rate changes a shared setting.
+        let (r0, p0, c0) = self.script.defaults;
+        let offered = |r: u32| dev.rates.is_empty() || dev.rates.contains(&r);
+        let may_configure = req.configure == Configure::MayConfigure;
+        let rate = match req.rate {
+            Want::Require(r) if !offered(r) => {
+                return Err(OpenError::Unsupported {
+                    what: format!("a rate of {r} Hz"),
+                });
+            }
+            Want::Require(r) if r != r0 && !may_configure => {
+                return Err(OpenError::Unsupported {
+                    what: format!(
+                        "a rate of {r} Hz under Configure::ReadOnly (the device runs at {r0} Hz)"
+                    ),
+                });
+            }
+            Want::Prefer(r) if offered(r) && (r == r0 || may_configure) => r,
+            Want::Require(r) => r,
+            _ => r0,
+        };
+        let floor = crate::floor_period_frames(rate);
+        let period = match req.period_frames {
+            Want::Require(p) if crate::below_floor(p, rate) => {
+                let period_ns = u64::from(p) * 1_000_000_000 / u64::from(rate.max(1));
+                return Err(OpenError::BelowFloor { period_ns });
+            }
+            Want::Require(p) => p,
+            // `--cfg mutant_prefer_below_floor_refused` refuses instead of falling back: the contract's Prefer case
+            // fails.
+            Want::Prefer(p)
+                if crate::below_floor(p, rate) && cfg!(mutant_prefer_below_floor_refused) =>
+            {
+                return Err(OpenError::BelowFloor { period_ns: 0 });
+            }
+            Want::Prefer(p) => p.max(floor),
+            _ => p0.max(floor),
+        };
+        let max_ch = match req.direction {
+            Direction::Output => dev.output_channels,
+            _ => dev.input_channels,
+        }
+        .unwrap_or(c0);
+        let channels = match req.channels {
+            Want::Require(c) if c > max_ch || c == 0 => {
+                return Err(OpenError::Unsupported {
+                    what: format!("{c} channels"),
+                });
+            }
+            Want::Require(c) | Want::Prefer(c) => c.min(max_ch).max(1),
+            _ => c0.min(max_ch),
+        };
+        Ok(Granted {
+            device: dev.id.clone(),
+            direction: req.direction,
+            rate,
+            period_frames: period,
+            max_frames_per_call: period,
+            channels,
+            format: SampleFormat::F32,
+            mode: if req.mode == Mode::Exclusive {
+                Mode::Exclusive
+            } else {
+                Mode::Shared
+            },
+            fallback: (req.mode == Mode::Auto)
+                .then(|| "the fake device grants shared for Auto".to_string()),
+            role: RoleReport::Degraded {
+                reason: match req.role {
+                    ThreadClass::Normal => "normal priority was asked for".into(),
+                    _ => "the fake device's thread is not promoted".into(),
+                },
+            },
+            rt_join: None,
+            latency: LatencyReport {
+                output_queue_frames: (req.direction == Direction::Output).then_some(period),
+                output_device_frames: None,
+                output_safety_frames: None,
+                buffer_frames: Some(period),
+                input_device_frames: None,
+            },
+            server_mediated: Some(false),
+            clock_domain: None,
+        })
+    }
+
+    fn events(&self) -> Option<EventSink> {
+        self.sink.lock().unwrap().clone()
+    }
+
+    /// Open a stream whose calls the test drives with [`FakeDriver::tick`], on the test's thread.
+    pub fn open_manual(
+        &self,
+        req: &OpenRequest,
+        process: Box<dyn Process>,
+    ) -> Result<(Stream, FakeDriver), OpenError> {
+        let granted = self.grant(req)?;
+        let runner = Runner::new(process, &granted, self.events());
+        let (counters, stopped, poisoned) =
+            (runner.counters(), runner.stopped(), runner.poisoned());
+        let (control, interrupted) = (runner.control(), runner.interrupted());
+        let shared = Arc::new(Mutex::new(Some(runner)));
+        let s2 = shared.clone();
+        let stream = Stream::new(granted.clone(), counters, stopped, poisoned, move || {
+            // Waits for a call in flight (it holds the lock), then drops the runner and the process.
+            s2.lock().unwrap().take();
+        })
+        .watching_interruption(interrupted);
+        Ok((
+            stream,
+            FakeDriver {
+                shared,
+                control,
+                granted,
+                device_frame: 0,
+                started: Instant::now(),
+                interrupted: false,
+            },
+        ))
+    }
+}
+
+impl Host for FakeHost {
+    fn name(&self) -> &str {
+        "fake"
+    }
+
+    fn devices(&self) -> Result<Vec<DeviceInfo>, HostError> {
+        Ok(self.script.devices.clone())
+    }
+
+    fn watch(&self, sink: EventSink) -> Result<Watch, HostError> {
+        *self.sink.lock().unwrap() = Some(sink);
+        let s = self.sink.clone();
+        Ok(Watch::new(move || {
+            s.lock().unwrap().take();
+        }))
+    }
+
+    fn current(
+        &self,
+        device: &DeviceChoice,
+        direction: Direction,
+    ) -> Result<DeviceSettings, HostError> {
+        let mut req = OpenRequest::new(direction);
+        req.device = device.clone();
+        let g = self.grant(&req).map_err(|_| HostError::NoSuchDevice)?;
+        Ok(DeviceSettings::new(g.rate, g.period_frames, g.channels))
+    }
+
+    /// The timer mode: a clocked thread calls `process` every period, until the stream is closed.
+    fn open(&self, req: &OpenRequest, process: Box<dyn Process>) -> Result<Stream, OpenError> {
+        let granted = self.grant(req)?;
+        let mut runner = Runner::new(process, &granted, self.events());
+        let (counters, stopped, poisoned) =
+            (runner.counters(), runner.stopped(), runner.poisoned());
+        let control = runner.control();
+        let quit = Arc::new(AtomicBool::new(false));
+        let q2 = quit.clone();
+        let (frames, ch) = (
+            granted.period_frames as usize,
+            usize::from(granted.channels),
+        );
+        let period = Duration::from_nanos(
+            u64::from(granted.period_frames) * 1_000_000_000 / u64::from(granted.rate),
+        );
+        let thread = std::thread::Builder::new()
+            .name("aethergate-fake".into())
+            .spawn(move || {
+                let mut out = vec![0.0f32; frames * ch];
+                let input = vec![0.0f32; frames * ch];
+                runner.prime(&mut out);
+                let t0 = Instant::now();
+                let mut n: u64 = 0;
+                while !q2.load(Ordering::Acquire) {
+                    n += 1;
+                    // The n-th period, saturating rather than wrapping a 32-bit count.
+                    let due = t0 + period.saturating_mul(u32::try_from(n).unwrap_or(u32::MAX));
+                    if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(wait);
+                    }
+                    let time = IoTime {
+                        device_frame: (n - 1) * frames as u64,
+                        host_ns: t0.elapsed().as_nanos() as u64,
+                        lost_frames: 0,
+                        flags: 0,
+                    };
+                    runner.run(frames, &mut out, &input, time);
+                }
+                drop(runner);
+            })
+            .map_err(|e| OpenError::Backend {
+                code: 0,
+                text: format!("the fake device's thread: {e}"),
+            })?;
+        Ok(Stream::new(granted, counters, stopped, poisoned, move || {
+            quit.store(true, Ordering::Release);
+            let _ = thread.join();
+        })
+        .pausing(move |paused| {
+            control.set_paused(paused);
+            Ok(())
+        }))
+    }
+}
+
+/// The test's handle on a manually driven fake stream.
+#[derive(Debug)]
+pub struct FakeDriver {
+    shared: Arc<Mutex<Option<Runner>>>,
+    control: RunnerControl,
+    granted: Granted,
+    device_frame: u64,
+    started: Instant,
+    interrupted: bool,
+}
+
+impl std::fmt::Debug for Runner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Runner")
+    }
+}
+
+impl FakeDriver {
+    /// One device wake of `frames` frames (it may exceed `max_frames_per_call`: the runner splits it), with `input`
+    /// for an input stream. Returns the output written; empty once the stream is closed.
+    pub fn tick(&mut self, frames: usize, input: &[f32]) -> Vec<f32> {
+        let ch = usize::from(self.granted.channels);
+        let mut out = vec![0.0f32; frames * ch];
+        // Interrupted: the device clock stands still (the runner's gate keeps `process` out and writes silence).
+        if self.interrupted {
+            let mut g = self.shared.lock().unwrap();
+            if let Some(r) = g.as_mut() {
+                let time = IoTime::new(
+                    self.device_frame,
+                    self.started.elapsed().as_nanos() as u64,
+                    0,
+                );
+                r.run(frames, &mut out, input, time);
+            }
+            return out;
+        }
+        let mut g = self.shared.lock().unwrap();
+        let Some(r) = g.as_mut() else {
+            return Vec::new();
+        };
+        let time = IoTime {
+            device_frame: self.device_frame,
+            host_ns: self.started.elapsed().as_nanos() as u64,
+            lost_frames: 0,
+            flags: 0,
+        };
+        r.run(frames, &mut out, input, time);
+        self.device_frame += frames as u64;
+        out
+    }
+
+    /// The device changed its rate mid-stream: the grant broke (silence, stopped, `Changed` posted).
+    pub fn change_rate(&mut self, rate: u32) {
+        let id = self.granted.device.clone();
+        self.break_with(Event::Changed {
+            id,
+            what: Change::Rate(rate),
+        });
+    }
+
+    /// The device went away: the grant broke (silence, stopped, `Lost` posted).
+    pub fn lose(&mut self) {
+        let id = self.granted.device.clone();
+        self.break_with(Event::Lost(id));
+    }
+
+    /// The driver asks for a reset (ASIO's reset request): the grant broke (silence, stopped, `ResetRequest`).
+    pub fn request_reset(&mut self) {
+        let id = self.granted.device.clone();
+        self.break_with(Event::ResetRequest(id));
+    }
+
+    /// The OS paused the stream (`Interrupted` posted): ticks write silence without calling `process` and without
+    /// advancing the device clock, until [`FakeDriver::resume`]. The grant holds; nothing is stopped.
+    pub fn interrupt(&mut self, why: Interruption) {
+        self.interrupted = true;
+        self.control.interrupt(self.granted.device.clone(), why);
+    }
+
+    /// The interrupted stream runs again on the same grant (`Resumed` posted).
+    pub fn resume(&mut self) {
+        self.interrupted = false;
+        self.control.resume(self.granted.device.clone());
+    }
+
+    fn break_with(&mut self, e: Event) {
+        // Through the control handle, as a backend's error thread does: no lock shared with the callback.
+        self.control.break_grant(e);
+    }
+}
+
+/// No device and no thread: [`Offline::render`] runs `process` once per call on the caller's thread (bounces,
+/// renders).
+#[derive(Debug)]
+pub struct Offline {
+    runner: Runner,
+    granted: Granted,
+    frame: u64,
+}
+
+impl Offline {
+    /// An offline renderer at `rate` Hz, `channels` wide, at most `max_frames` per call.
+    pub fn new(rate: u32, channels: u16, max_frames: u32, process: Box<dyn Process>) -> Offline {
+        let granted = Granted {
+            device: DeviceId("offline".into()),
+            direction: Direction::Output,
+            rate,
+            period_frames: max_frames,
+            max_frames_per_call: max_frames,
+            channels,
+            format: SampleFormat::F32,
+            mode: Mode::Exclusive,
+            fallback: None,
+            role: RoleReport::Degraded {
+                reason: "offline: the caller's thread".into(),
+            },
+            rt_join: None,
+            latency: LatencyReport::default(),
+            server_mediated: Some(false),
+            clock_domain: None,
+        };
+        Offline {
+            runner: Runner::new(process, &granted, None),
+            granted,
+            frame: 0,
+        }
+    }
+
+    /// What the renderer grants.
+    pub fn granted(&self) -> &Granted {
+        &self.granted
+    }
+
+    /// Render `out.len() / channels` frames into `out`.
+    pub fn render(&mut self, out: &mut [f32]) {
+        let frames = out.len() / usize::from(self.granted.channels.max(1));
+        let time = IoTime {
+            device_frame: self.frame,
+            host_ns: 0,
+            lost_frames: 0,
+            flags: 0,
+        };
+        self.runner.run(frames, out, &[], time);
+        self.frame += frames as u64;
+    }
+}

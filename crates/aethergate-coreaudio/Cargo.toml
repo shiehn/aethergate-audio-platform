@@ -1,0 +1,16 @@
+[package]
+name = "aethergate-coreaudio"
+description = "A CoreAudio output backend for aethergate: the device's own IO thread, its channel names, latency and overloads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aethergate.workspace = true
+runecraft-rt.workspace = true
+
+[dev-dependencies]
+runecraft-rt = { workspace = true, features = ["lab-death"] }

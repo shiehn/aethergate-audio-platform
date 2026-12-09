@@ -1,0 +1,327 @@
+//! The contract every [`Host`] keeps, as checks a backend's own tests run against its host: open a real stream
+//! through [`Host::open`], let real time pass, and assert what the trait promises. The fake device runs them
+//! (`tests/contract.rs`), and so does every OS backend, against a device its test machine has (a loopback, a null sink).
+//!
+//! Each check panics (an `assert!`) on a broken promise, so call them from tests only. What the checks need to know
+//! about the device is in [`Expect`].
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::{
+    Configure, DeviceChoice, Direction, FLOOR_PERIOD_NS, Granted, Host, HostError, Io, OpenError,
+    OpenRequest, Process, Stream, Want,
+};
+
+/// What the checks may assume about the device a host opens.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Expect {
+    /// The device to open (and its direction).
+    pub device: DeviceChoice,
+    /// The direction.
+    pub direction: Direction,
+    /// A sample rate the device does not offer at all (a `Require` of it must be refused).
+    pub unsupported_rate: u32,
+    /// A channel count above what the device has.
+    pub too_many_channels: u16,
+    /// A period, in frames, the device takes as asked (`Require`d by the playing checks).
+    pub period_frames: u32,
+    /// How long a check waits for a stream to reach its next call count before it fails.
+    pub patience: Duration,
+}
+
+impl Expect {
+    /// The device's expectations: open `device` in `direction`, with these facts.
+    pub fn new(
+        device: DeviceChoice,
+        direction: Direction,
+        unsupported_rate: u32,
+        too_many_channels: u16,
+        period_frames: u32,
+    ) -> Expect {
+        Expect {
+            device,
+            direction,
+            unsupported_rate,
+            too_many_channels,
+            period_frames,
+            patience: Duration::from_secs(10),
+        }
+    }
+
+    fn request(&self) -> OpenRequest {
+        let mut r = OpenRequest::new(self.direction);
+        r.device = self.device.clone();
+        r
+    }
+}
+
+/// Counts its calls, records the largest call and whether a call is running, panics (with a fixed message, which
+/// needs no allocation) on call `panic_at`, records its drop.
+struct Probe {
+    calls: Arc<AtomicU64>,
+    largest: Arc<AtomicU64>,
+    in_call: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+    panic_at: u64,
+}
+
+impl Process for Probe {
+    fn prepare(&mut self, _: &Granted) {}
+    fn process(&mut self, io: &mut Io<'_>) {
+        self.in_call.store(true, Ordering::SeqCst);
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        self.largest.fetch_max(io.frames as u64, Ordering::SeqCst);
+        if n == self.panic_at {
+            self.in_call.store(false, Ordering::SeqCst);
+            panic!("the contract's injected panic");
+        }
+        io.output.fill(0.0);
+        self.in_call.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+struct Handles {
+    calls: Arc<AtomicU64>,
+    largest: Arc<AtomicU64>,
+    in_call: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+
+fn probe(panic_at: u64) -> (Box<dyn Process>, Handles) {
+    let h = Handles {
+        calls: Arc::default(),
+        largest: Arc::default(),
+        in_call: Arc::default(),
+        dropped: Arc::default(),
+    };
+    let p = Probe {
+        calls: h.calls.clone(),
+        largest: h.largest.clone(),
+        in_call: h.in_call.clone(),
+        dropped: h.dropped.clone(),
+        panic_at,
+    };
+    (Box::new(p), h)
+}
+
+fn wait_for(e: &Expect, what: &str, done: impl Fn() -> bool) {
+    let t0 = Instant::now();
+    while !done() {
+        assert!(
+            t0.elapsed() < e.patience,
+            "the stream never reached: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn open_ok<H: Host>(host: &H, r: &OpenRequest, p: Box<dyn Process>) -> Stream {
+    match host.open(r, p) {
+        Ok(s) => s,
+        Err(e) => panic!(
+            "{}: an open the device should grant was refused: {e}",
+            host.name()
+        ),
+    }
+}
+
+/// The `Want` rules ([`Want`]'s docs): an unmet `Require` is refused, a `Prefer` below the floor falls back to at least
+/// the floor, a `Prefer` the device lacks is granted as something else, and a refused open leaves nothing open.
+pub fn negotiation<H: Host>(host: &H, e: &Expect) {
+    let name = host.name();
+    let mut r = e.request();
+    r.rate = Want::Require(e.unsupported_rate);
+    let (p, h) = probe(0);
+    assert!(
+        matches!(host.open(&r, p), Err(OpenError::Unsupported { .. })),
+        "{name}: a required rate the device lacks is refused"
+    );
+    assert!(
+        h.dropped.load(Ordering::SeqCst),
+        "{name}: a refused open keeps nothing (its process is dropped)"
+    );
+
+    let mut r = e.request();
+    r.period_frames = Want::Require(1);
+    assert!(
+        matches!(host.open(&r, probe(0).0), Err(OpenError::BelowFloor { .. })),
+        "{name}: a required period below the floor is refused"
+    );
+
+    let mut r = e.request();
+    r.period_frames = Want::Prefer(1);
+    let s = open_ok(host, &r, probe(0).0);
+    let g = s.granted().clone();
+    s.close();
+    let period_ns = u64::from(g.period_frames) * 1_000_000_000 / u64::from(g.rate.max(1));
+    assert!(
+        period_ns >= FLOOR_PERIOD_NS,
+        "{name}: a Prefer below the floor falls back to the floor ({g:?})"
+    );
+
+    let mut r = e.request();
+    r.rate = Want::Prefer(e.unsupported_rate);
+    let s = open_ok(host, &r, probe(0).0);
+    assert_ne!(
+        s.granted().rate,
+        e.unsupported_rate,
+        "{name}: an unmet Prefer shows in the grant"
+    );
+    s.close();
+
+    for c in [0, e.too_many_channels] {
+        let mut r = e.request();
+        r.channels = Want::Require(c);
+        assert!(
+            matches!(
+                host.open(&r, probe(0).0),
+                Err(OpenError::Unsupported { .. })
+            ),
+            "{name}: {c} required channels are refused"
+        );
+    }
+
+    let mut r = e.request();
+    r.configure = Configure::ReadOnly;
+    r.rate = Want::Prefer(e.unsupported_rate);
+    let s = open_ok(host, &r, probe(0).0);
+    s.close();
+}
+
+/// A stream plays: `process` is called with at most `max_frames_per_call` frames, the counters move, the first call
+/// came after a priming, and `close` waits for a call in flight, drops the process and nothing is called after it.
+pub fn plays_and_closes<H: Host>(host: &H, e: &Expect) {
+    let name = host.name();
+    let mut r = e.request();
+    r.period_frames = Want::Require(e.period_frames);
+    let (p, h) = probe(0);
+    let s = open_ok(host, &r, p);
+    let max = u64::from(s.granted().max_frames_per_call);
+    wait_for(e, "five calls", || h.calls.load(Ordering::SeqCst) >= 5);
+    let c = s.counters().read();
+    assert!(
+        c.frames > 0 && c.callbacks >= 5,
+        "{name}: the counters move ({c:?})"
+    );
+    assert!(
+        c.primes >= 1,
+        "{name}: the thread was primed before its first call"
+    );
+    assert!(
+        h.largest.load(Ordering::SeqCst) <= max,
+        "{name}: no call exceeds max_frames_per_call"
+    );
+    s.close();
+    assert!(
+        !h.in_call.load(Ordering::SeqCst),
+        "{name}: close returned with a call in flight"
+    );
+    assert!(
+        h.dropped.load(Ordering::SeqCst),
+        "{name}: close drops the process"
+    );
+    let after = h.calls.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        h.calls.load(Ordering::SeqCst),
+        after,
+        "{name}: no call after close"
+    );
+}
+
+/// A panic in `process` is caught: counted, the stream poisoned, `process` never entered again, and the host's
+/// thread lives on (the stream still closes). Needs [`crate::runner::install_realtime_panic_hook`] when the
+/// allocation guard is installed (it frees the panic's payload at the catch, outside the realtime scope).
+///
+/// Interruptions are not checked here: no backend can be made to interrupt on demand, so their forwarding
+/// ([`crate::runner::RunnerControl::interrupt`]) is checked through the fake device only.
+pub fn a_panic_poisons<H: Host>(host: &H, e: &Expect) {
+    let name = host.name();
+    let mut r = e.request();
+    r.period_frames = Want::Require(e.period_frames);
+    let (p, h) = probe(2);
+    let s = open_ok(host, &r, p);
+    wait_for(e, "the panic", || s.counters().read().panics == 1);
+    assert!(s.is_poisoned(), "{name}: a panic poisons the stream");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        h.calls.load(Ordering::SeqCst),
+        2,
+        "{name}: process is never entered after the panic"
+    );
+    // No crash log: a conformance check of a backend; a panic in close fails the check below.
+    let closed = catch_unwind(AssertUnwindSafe(|| s.close()));
+    assert!(closed.is_ok(), "{name}: a poisoned stream still closes");
+}
+
+/// A backend that can pause: no new call while paused, calls again after resuming, the same grant.
+/// One that cannot says so and plays on.
+pub fn pauses_and_resumes<H: Host>(host: &H, e: &Expect) {
+    let name = host.name();
+    let mut r = e.request();
+    r.period_frames = Want::Require(e.period_frames);
+    let (p, h) = probe(0);
+    let s = open_ok(host, &r, p);
+    wait_for(e, "a first call", || h.calls.load(Ordering::SeqCst) >= 1);
+    match s.pause() {
+        Err(HostError::Unsupported { .. }) => return,
+        other => assert_eq!(other, Ok(()), "{name}: a pause"),
+    }
+    assert_eq!(s.pause(), Ok(()), "{name}: pausing twice");
+    // A call in flight may finish.
+    std::thread::sleep(Duration::from_millis(50));
+    let at = h.calls.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        h.calls.load(Ordering::SeqCst),
+        at,
+        "{name}: no call while paused"
+    );
+    assert!(!s.is_stopped(), "{name}: a pause keeps the grant");
+    assert_eq!(s.resume(), Ok(()), "{name}: a resume");
+    wait_for(e, "a call after resuming", || {
+        h.calls.load(Ordering::SeqCst) > at
+    });
+    assert_eq!(s.pause(), Ok(()), "{name}: a second pause");
+    s.close();
+    assert!(
+        h.dropped.load(Ordering::SeqCst),
+        "{name}: a paused stream closes"
+    );
+}
+
+/// What [`Host::current`] reads is what a plain open is granted, where the backend can read it.
+pub fn current_matches_an_open<H: Host>(host: &H, e: &Expect) {
+    let name = host.name();
+    let now = match host.current(&e.device, e.direction) {
+        Err(HostError::Unsupported { .. }) => return,
+        other => other.unwrap_or_else(|x| panic!("{name}: the current settings: {x}")),
+    };
+    let s = open_ok(host, &e.request(), probe(0).0);
+    let g = s.granted();
+    assert_eq!(
+        (now.rate, now.period_frames, now.channels),
+        (g.rate, g.period_frames, g.channels),
+        "{name}: the current settings are a plain open's"
+    );
+    s.close();
+}
+
+/// Every check above.
+pub fn all<H: Host>(host: &H, e: &Expect) {
+    negotiation(host, e);
+    plays_and_closes(host, e);
+    a_panic_poisons(host, e);
+    pauses_and_resumes(host, e);
+    current_matches_an_open(host, e);
+}

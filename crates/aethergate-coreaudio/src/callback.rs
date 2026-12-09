@@ -1,0 +1,178 @@
+//! The IO callback's body: the stream's runner, between the device's buffers and the app's interleaved ones.
+
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use aethergate::runner::Runner;
+use aethergate::{CLOCK_RESET, Counters, DISCONTINUITY, Direction, IoTime};
+use runecraft_rt::{alloc_guard, clock};
+
+use crate::hal::{Cycle, Handler, Input, Output, Stamp};
+
+struct State {
+    runner: Runner,
+    direction: Direction,
+    /// Interleaved, whole frames.
+    scratch: Box<[f32]>,
+    channels: usize,
+    /// The device frame the next call should start at.
+    next: Option<u64>,
+}
+
+pub(crate) struct Callback {
+    busy: AtomicBool,
+    /// The device was stopped and started: its clock moving on is not a skip.
+    restarted: AtomicBool,
+    state: UnsafeCell<State>,
+}
+
+// SAFETY: `state` is touched only between taking `busy` and releasing it, so by one thread at a time; `Runner` is `Send`.
+unsafe impl Sync for Callback {}
+
+impl Callback {
+    pub(crate) fn new(
+        runner: Runner,
+        direction: Direction,
+        channels: usize,
+        max_frames: usize,
+    ) -> Callback {
+        Callback {
+            busy: AtomicBool::new(false),
+            restarted: AtomicBool::new(false),
+            state: UnsafeCell::new(State {
+                runner,
+                direction,
+                scratch: vec![0.0; channels * max_frames].into_boxed_slice(),
+                channels,
+                next: None,
+            }),
+        }
+    }
+}
+
+impl Callback {
+    pub(crate) fn restart(&self) {
+        self.restarted.store(true, Ordering::Release);
+    }
+}
+
+impl Handler for Callback {
+    fn io(&self, cycle: &mut Cycle<'_>) {
+        // A device makes one call at a time. Should two ever meet, the second is silent.
+        if self.busy.swap(true, Ordering::Acquire) {
+            cycle.output.silence();
+            return;
+        }
+        // SAFETY: `busy` is held.
+        let state = unsafe { &mut *self.state.get() };
+        if self.restarted.swap(false, Ordering::AcqRel) {
+            state.next = None;
+        }
+        state.cycle(cycle);
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
+impl State {
+    fn cycle(&mut self, cycle: &mut Cycle<'_>) {
+        cycle.output.silence();
+        if !alloc_guard::thread_primed() {
+            self.runner.prime(&mut self.scratch);
+            return;
+        }
+        match self.direction {
+            Direction::Input => self.record(&cycle.input, cycle.input_time),
+            _ => self.play(&mut cycle.output, cycle.output_time),
+        }
+    }
+
+    /// Where a cycle of `frames` frames starts, the frames skipped before it, and what to flag.
+    fn place(&mut self, stamp: Stamp, frames: usize) -> (u64, u64, u32) {
+        let expected = self.next;
+        let start = stamp
+            .sample_time
+            .map_or(expected.unwrap_or(0), |t| t.max(0.0) as u64);
+        self.next = Some(start + frames as u64);
+        match expected {
+            Some(e) if start > e => (start, start - e, DISCONTINUITY),
+            Some(e) if start < e => (start, 0, CLOCK_RESET),
+            _ => (start, 0, 0),
+        }
+    }
+
+    fn play(&mut self, out: &mut Output<'_>, stamp: Stamp) {
+        let frames = out.frames();
+        let (start, _, mut flags) = self.place(stamp, frames);
+        let host_ns = clock::ticks_to_ns(clock::host_ticks());
+        let room = self.scratch.len() / self.channels;
+        let mut done = 0;
+        while done < frames {
+            let n = (frames - done).min(room);
+            let block = &mut self.scratch[..n * self.channels];
+            let time = IoTime::new(start + done as u64, host_ns, flags);
+            self.runner.run(n, block, &[], time);
+            deliver(out, block, self.channels, done);
+            done += n;
+            flags = 0;
+        }
+    }
+
+    fn record(&mut self, input: &Input<'_>, stamp: Stamp) {
+        let frames = input.frames();
+        let (start, mut lost, mut flags) = self.place(stamp, frames);
+        if flags != 0 {
+            Counters::bump(&self.runner.counters().input_discontinuities);
+        }
+        let host_ns = clock::ticks_to_ns(stamp.host_ticks.unwrap_or_else(clock::host_ticks));
+        let room = self.scratch.len() / self.channels;
+        let mut done = 0;
+        while done < frames {
+            let n = (frames - done).min(room);
+            let block = &mut self.scratch[..n * self.channels];
+            collect(input, block, self.channels, done);
+            let time = IoTime::new(start + done as u64, host_ns, flags).after_losing(lost);
+            self.runner.run(n, &mut [], block, time);
+            done += n;
+            (lost, flags) = (0, 0);
+        }
+    }
+}
+
+/// Reads interleaved `block` from frame `at` of the device's buffers. What a buffer does not hold is silence.
+fn collect(input: &Input<'_>, block: &mut [f32], channels: usize, at: usize) {
+    block.fill(0.0);
+    let mut first = 0;
+    for (width, samples) in input.each() {
+        if width == 0 {
+            continue;
+        }
+        let used = channels.saturating_sub(first).min(width);
+        if used > 0 {
+            let rows = samples.chunks_exact(width).skip(at);
+            for (to, from) in block.chunks_mut(channels).zip(rows) {
+                to[first..first + used].copy_from_slice(&from[..used]);
+            }
+        }
+        first += width;
+    }
+}
+
+/// Writes interleaved `block` from frame `at` of the device's buffers. Device channels past the stream's stay silent.
+fn deliver(out: &mut Output<'_>, block: &[f32], channels: usize, at: usize) {
+    let mut first = 0;
+    for (width, samples) in out.each() {
+        if width == 0 {
+            continue;
+        }
+        let used = channels.saturating_sub(first).min(width);
+        if used > 0 {
+            let rows = samples.chunks_mut(width).skip(at);
+            for (to, from) in rows.zip(block.chunks(channels)) {
+                if to.len() == width {
+                    to[..used].copy_from_slice(&from[first..first + used]);
+                }
+            }
+        }
+        first += width;
+    }
+}
