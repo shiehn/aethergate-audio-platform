@@ -261,48 +261,67 @@ impl Offer {
     }
 }
 
-/// Finds a playing stream whose device stopped calling, in steps of the owner thread.
+/// Finds a playing stream whose device stopped calling. The silence is measured in elapsed time, so a busy owner thread
+/// that wakes late, or early for a request, does not change when a stream is lost.
 #[derive(Debug)]
 struct Stall {
-    limit: u64,
+    limit: Duration,
     seen: u64,
-    idle: u64,
+    idle: Duration,
+    /// When the last step ran.
+    last: Option<Instant>,
     /// Calls since the stream started or resumed.
     warm: u64,
+    told: bool,
 }
+
+/// A longer gap between two steps counts as at most this much silence: a computer that slept, or a thread that was
+/// not scheduled, has not watched the device for that time.
+const STEP_AT_MOST: Duration = Duration::from_millis(500);
 
 impl Stall {
     /// For calls of `period` frames at `rate`: [`STALLED_MS`], or eight periods if that is longer.
     fn new(rate: u32, period: u32) -> Stall {
         let periods_ms = 8_000 * u64::from(period) / u64::from(rate.max(1));
         Stall {
-            limit: STALLED_MS.max(periods_ms) / OWNER_STEP.as_millis() as u64,
+            limit: Duration::from_millis(STALLED_MS.max(periods_ms)),
             seen: 0,
-            idle: 0,
+            idle: Duration::ZERO,
+            last: None,
             warm: 0,
+            told: false,
         }
     }
 
-    /// One step, with the number of calls so far. True once, when the device has been silent for too long. A sound
-    /// server may take two calls and then nothing for a second or two before a stream is under way, so until
+    /// One step at `now`, with the number of calls so far. True once, when the device has been silent for too long. A
+    /// sound server may take two calls and then nothing for a second or two before a stream is under way, so until
     /// [`WARM_CALLS`] calls have come the wait is [`START_MS`].
-    fn step(&mut self, calls: u64, paused: bool) -> bool {
+    fn step(&mut self, now: Instant, calls: u64, paused: bool) -> bool {
+        let gap = self
+            .last
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last))
+            .min(STEP_AT_MOST);
+        self.last = Some(now);
         if paused {
-            (self.seen, self.idle, self.warm) = (calls, 0, 0);
+            (self.seen, self.idle, self.warm, self.told) = (calls, Duration::ZERO, 0, false);
             return false;
         }
         if calls != self.seen {
             self.warm += calls - self.seen;
-            (self.seen, self.idle) = (calls, 0);
+            (self.seen, self.idle, self.told) = (calls, Duration::ZERO, false);
             return false;
         }
-        self.idle += 1;
+        self.idle += gap;
         let limit = if self.warm < WARM_CALLS {
-            self.limit.max(START_MS / OWNER_STEP.as_millis() as u64)
+            self.limit.max(Duration::from_millis(START_MS))
         } else {
             self.limit
         };
-        self.idle == limit && !cfg!(mutant_cpal_stall_unchecked)
+        if self.told || self.idle < limit || cfg!(mutant_cpal_stall_unchecked) {
+            return false;
+        }
+        self.told = true;
+        true
     }
 }
 
@@ -1024,7 +1043,7 @@ impl Host for CpalHost {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
                     let now = calls.read();
-                    if stall.step(now.callbacks + now.primes, paused) {
+                    if stall.step(Instant::now(), now.callbacks + now.primes, paused) {
                         watched.break_grant(Event::Lost(notice_id.clone()));
                     }
                     if notice.swap(false, Ordering::AcqRel)
@@ -1534,42 +1553,76 @@ mod tests {
     }
 
     /// The wait: two seconds once a stream is under way, longer for a very long period, ten seconds after a start or a
-    /// resume; a pause never counts.
+    /// resume; a pause never counts; a long gap between steps counts as little; it is said once.
     #[test]
     fn the_stall_check_allows_for_long_periods_slow_starts_and_pauses() {
-        let lost_after = |s: &mut Stall, calls: u64| {
-            (1..10_000)
-                .find(|_| s.step(calls, false))
-                .map(|n| n * OWNER_STEP.as_millis() as u64)
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        // Steps every `every` ms from `from`; the elapsed ms at the first true.
+        let lost_after = |s: &mut Stall, from: u64, every: u64, calls: u64| {
+            (1..100_000)
+                .map(|n| from + n * every)
+                .find(|&at| s.step(ms(at), calls, false))
+                .map(|at| at - from)
         };
         let warm = |rate, period| {
             let mut s = Stall::new(rate, period);
-            assert!(!s.step(WARM_CALLS, false));
+            assert!(!s.step(ms(0), WARM_CALLS, false));
             s
         };
         assert_eq!(
-            lost_after(&mut warm(48_000, 256), WARM_CALLS),
+            lost_after(&mut warm(48_000, 256), 0, 50, WARM_CALLS),
             Some(STALLED_MS)
         );
-        assert_eq!(lost_after(&mut warm(8_000, 8_000), WARM_CALLS), Some(8_000));
-        let mut cold = Stall::new(48_000, 256);
-        assert!(!cold.step(2, false));
         assert_eq!(
-            lost_after(&mut cold, 2),
+            lost_after(&mut warm(48_000, 256), 0, 7, WARM_CALLS),
+            Some(2_002),
+            "steps of any length"
+        );
+        assert_eq!(
+            lost_after(&mut warm(48_000, 256), 0, 400, WARM_CALLS),
+            Some(2_000)
+        );
+        assert_eq!(
+            lost_after(&mut warm(8_000, 8_000), 0, 50, WARM_CALLS),
+            Some(8_000)
+        );
+        let mut cold = Stall::new(48_000, 256);
+        assert!(!cold.step(ms(0), 2, false));
+        assert_eq!(
+            lost_after(&mut cold, 0, 50, 2),
             Some(START_MS),
             "two calls, then a wait"
         );
         assert_eq!(
-            lost_after(&mut Stall::new(48_000, 256), 0),
-            Some(START_MS),
-            "no call at all"
+            lost_after(&mut Stall::new(48_000, 256), 0, 50, 0),
+            Some(START_MS + 50),
+            "no call at all: the first step only starts the clock"
         );
         let mut paused = warm(48_000, 256);
-        (0..10_000).for_each(|_| assert!(!paused.step(WARM_CALLS, true)));
+        (1..=10_000).for_each(|n| assert!(!paused.step(ms(n * 50), WARM_CALLS, true)));
         assert_eq!(
-            lost_after(&mut paused, WARM_CALLS),
+            lost_after(&mut paused, 500_000, 50, WARM_CALLS),
             Some(START_MS),
             "after a resume"
+        );
+
+        let mut slept = warm(48_000, 256);
+        assert!(
+            !slept.step(ms(3_600_000), WARM_CALLS, false),
+            "an hour asleep is not silence"
+        );
+        assert_eq!(
+            lost_after(&mut slept, 3_600_000, 50, WARM_CALLS),
+            Some(STALLED_MS - 500)
+        );
+
+        let mut once = warm(48_000, 256);
+        assert_eq!(lost_after(&mut once, 0, 50, WARM_CALLS), Some(STALLED_MS));
+        assert_eq!(
+            lost_after(&mut once, 2_000, 50, WARM_CALLS),
+            None,
+            "said once"
         );
     }
 }

@@ -253,14 +253,20 @@ fn a_device_that_stops_calling_is_lost_and_a_paused_one_is_not() {
     }
     std::thread::sleep(Duration::from_millis(500));
     state.dead.store(true, Ordering::Release);
+    let dead = Instant::now();
     std::thread::sleep(Duration::from_millis(STALLED_MS / 2));
     assert!(!s.is_stopped(), "not yet");
-    // The owner thread counts the silence in its own steps, which a busy machine can stretch.
-    let t = Instant::now();
-    while !s.is_stopped() && t.elapsed() < Duration::from_millis(STALLED_MS * 5) {
-        std::thread::sleep(Duration::from_millis(20));
+    // The silence is measured in elapsed time, so even a busy machine notices it about on time.
+    while !s.is_stopped() && dead.elapsed() < Duration::from_millis(STALLED_MS * 3) {
+        std::thread::sleep(Duration::from_millis(10));
     }
+    let after = dead.elapsed();
     assert!(s.is_stopped(), "a silent device is lost");
+    assert!(
+        after >= Duration::from_millis(STALLED_MS - 250)
+            && after < Duration::from_millis(STALLED_MS * 2),
+        "lost after {after:?}"
+    );
     let lost = events.try_iter().filter(|e| matches!(e, Event::Lost(_)));
     assert_eq!(lost.count(), 1, "told once");
     let t = Instant::now();
