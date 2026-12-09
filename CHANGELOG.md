@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `OpenError::RateNotSet`: an open that may configure the device could not write its sample rate (CoreAudio), so an app
+  can tell that from a rate the device did not take (`Unsupported`) or another failure.
 - `aethergate-coreaudio`'s `simulator` feature, off by default and for tests only: `SimulatedCoreAudio` scripts devices
   in CoreAudio's terms (stream layouts, rates, block, terminal and data source codes, hog mode, another process's IO,
   unplugging, overloads, failing calls), and `CoreAudioHost::simulated` puts a real `CoreAudioHost` over them, on any

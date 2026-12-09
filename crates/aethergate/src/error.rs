@@ -57,6 +57,16 @@ pub enum OpenError {
         /// Its text.
         text: String,
     },
+    /// An open that may configure the device ([`crate::Configure::MayConfigure`]) could not set its sample rate:
+    /// the write itself failed, and the device keeps its own rate.
+    RateNotSet {
+        /// The rate asked for.
+        rate: u32,
+        /// The backend's code.
+        code: i64,
+        /// Its text.
+        text: String,
+    },
 }
 
 impl fmt::Display for HostError {
@@ -87,6 +97,12 @@ impl fmt::Display for OpenError {
             OpenError::Denied => write!(f, "access denied"),
             OpenError::PermissionNeeded => write!(f, "the user has not been asked for access yet"),
             OpenError::Backend { code, text } => write!(f, "backend error {code}: {text}"),
+            OpenError::RateNotSet { rate, code, text } => {
+                write!(
+                    f,
+                    "the device's rate could not be set to {rate} Hz ({code}: {text})"
+                )
+            }
         }
     }
 }

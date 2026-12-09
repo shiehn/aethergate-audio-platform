@@ -369,7 +369,11 @@ impl Host for CoreAudioHost {
         let before = hal.nominal_sample_rate(dev).map_err(open_error)?;
         if let Some(rate) = plan.set_rate {
             hal.set_nominal_sample_rate(dev, rate.into())
-                .map_err(open_error)?;
+                .map_err(|e| OpenError::RateNotSet {
+                    rate,
+                    code: e.code(),
+                    text: e.to_string(),
+                })?;
         }
         let opened = self.start(hal, dev, &plan, process);
         if opened.is_err() && plan.set_rate.is_some() {

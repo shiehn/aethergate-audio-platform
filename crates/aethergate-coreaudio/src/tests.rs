@@ -965,7 +965,10 @@ fn a_failed_rate_write_refuses_the_open_once() {
     req.rate = Want::Require(44_100);
     req.configure = Configure::MayConfigure;
     fake.sim.fail_once(SimFailure::SetRate);
-    assert!(fake.host().open(&req, numbered()).is_err());
+    assert!(matches!(
+        fake.host().open(&req, numbered()),
+        Err(OpenError::RateNotSet { rate: 44_100, .. })
+    ));
     assert_eq!(fake.speakers(|d| d.rate), 48_000, "the rate did not move");
     assert!(fake.idle());
     let stream = fake.host().open(&req, numbered()).unwrap();
