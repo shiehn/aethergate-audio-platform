@@ -700,6 +700,9 @@ fn a_skip_in_the_devices_clock_is_flagged() {
 #[test]
 fn a_pause_rests_the_device_and_is_no_skip() {
     let (fake, flags) = (Fake::new(), Arc::new(AtomicU64::new(0)));
+    // A long period (4096 frames, 85 ms): a call is late only after 170 ms, which a busy machine's scheduler does not
+    // reach, while the pause below lasts longer than that, so a pause counted as late still shows.
+    fake.with(|s| s.block = 4096);
     let stream = fake
         .host()
         .open(&output(), Box::new(Numbered(flags.clone())))
@@ -714,7 +717,7 @@ fn a_pause_rests_the_device_and_is_no_skip() {
     let at = frames();
     // The device's clock moves on while nothing plays.
     fake.skip.store(48_000, Ordering::Relaxed);
-    thread::sleep(Duration::from_millis(20));
+    thread::sleep(Duration::from_millis(400));
     stream.resume().unwrap();
     wait("frames after the pause", || frames() > at);
     assert_eq!(
