@@ -197,6 +197,7 @@ impl<A: Api> Host for HostOf<A> {
             runner.poisoned(),
             runner.control(),
         );
+        let ended = runner.ended();
         if go_tx.send(Some(runner)).is_err() {
             let _ = t.join();
             return Err(OpenError::Backend {
@@ -209,6 +210,7 @@ impl<A: Api> Host for HostOf<A> {
             flags.stop.store(true, Ordering::Release);
             let _ = t.join();
         })
+        .reporting_end(ended)
         .pausing(move |paused| {
             control.set_paused(paused);
             pause_flags.paused.store(paused, Ordering::Release);

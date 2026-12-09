@@ -23,8 +23,8 @@
 //! `run` allocates nothing and takes no lock; the only shared state is atomics.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use runecraft_core::fpu::FzScope;
 use runecraft_core::scope::RealtimeScope;
@@ -69,6 +69,8 @@ pub struct Runner {
     /// Set by a pause: the gap before the next call is not a late call.
     rested: Arc<AtomicBool>,
     events: Option<EventSink>,
+    /// Why the grant broke, recorded before the stream stops ([`crate::Stream::ended_by`]). Never touched by `run`.
+    ended: Arc<Mutex<Option<Event>>>,
 }
 
 impl Runner {
@@ -88,6 +90,7 @@ impl Runner {
             last_start_ns: None,
             counters: Arc::new(Counters::default()),
             stopped: Arc::new(AtomicBool::new(false)),
+            ended: Arc::new(Mutex::new(None)),
             poisoned: Arc::new(AtomicBool::new(false)),
             interrupted: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
@@ -104,6 +107,11 @@ impl Runner {
     /// The stopped flag, to hand to the [`crate::Stream`].
     pub fn stopped(&self) -> Arc<AtomicBool> {
         self.stopped.clone()
+    }
+
+    /// Why the grant broke, to hand to the [`crate::Stream`] ([`crate::Stream::reporting_end`]).
+    pub fn ended(&self) -> Arc<Mutex<Option<Event>>> {
+        self.ended.clone()
     }
 
     /// The poisoned flag, to hand to the [`crate::Stream`].
@@ -222,6 +230,7 @@ impl Runner {
             paused: self.paused.clone(),
             rested: self.rested.clone(),
             events: self.events.clone(),
+            ended: self.ended.clone(),
         }
     }
 
@@ -242,6 +251,7 @@ pub struct RunnerControl {
     paused: Arc<AtomicBool>,
     rested: Arc<AtomicBool>,
     events: Option<EventSink>,
+    ended: Arc<Mutex<Option<Event>>>,
 }
 
 impl RunnerControl {
@@ -254,8 +264,15 @@ impl RunnerControl {
 
     /// The grant broke (a new rate, fewer channels, a lost device): the stream stops, so every later call writes
     /// silence and `process` is not entered again, and `event` is posted without blocking (a full channel sets the
-    /// sticky resync).
+    /// sticky resync). The first cause is recorded before the stream stops, so a stream found stopped already says
+    /// why ([`crate::Stream::ended_by`]), whether or not the event was delivered.
     pub fn break_grant(&self, event: Event) {
+        if !cfg!(mutant_runner_end_unrecorded) {
+            let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+            if ended.is_none() {
+                *ended = Some(event.clone());
+            }
+        }
         if !cfg!(mutant_runner_break_not_stopped) {
             self.stopped.store(true, Ordering::Release);
         }
@@ -418,6 +435,18 @@ mod tests {
             .join()
             .unwrap();
         assert!(r.stopped().load(Ordering::Relaxed));
+        assert_eq!(
+            *r.ended().lock().unwrap(),
+            Some(Event::Lost(DeviceId("t".into()))),
+            "the cause is recorded with the stop (`--cfg mutant_runner_end_unrecorded` fails this)"
+        );
+        // A second break keeps the first cause.
+        r.control()
+            .break_grant(Event::Lost(DeviceId("again".into())));
+        assert_eq!(
+            *r.ended().lock().unwrap(),
+            Some(Event::Lost(DeviceId("t".into())))
+        );
         r.run(64, &mut out, &[], t(1));
         assert!(out.iter().all(|s| *s == 0.0));
         assert!(

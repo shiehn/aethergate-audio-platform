@@ -328,6 +328,11 @@ fn a_lost_or_changed_device_stops_the_stream_and_posts_once() {
         fake.speakers(change);
         assert_eq!(events.recv_timeout(Duration::from_secs(10)).unwrap(), event);
         assert!(stream.is_stopped());
+        assert_eq!(
+            stream.ended_by(),
+            Some(event.clone()),
+            "the stream says why"
+        );
         assert!(
             events.recv_timeout(Duration::from_millis(250)).is_err(),
             "posted once"

@@ -235,6 +235,29 @@ fn an_interruption_pauses_without_breaking_the_grant_and_a_resume_continues() {
 }
 
 #[test]
+fn a_stopped_stream_says_what_ended_it_even_when_its_event_is_dropped() {
+    let host = FakeHost::default();
+    // A full channel: the break's event is dropped, and the stream still says why it stopped.
+    let (sink, _rx) = EventSink::channel(1);
+    assert!(sink.post(Event::Added(DeviceId("filler".into()))));
+    let _w = host.watch(sink).unwrap();
+    let (p, _h) = probe(0);
+    let (s, mut d) = host.open_manual(&out_req(), p).unwrap();
+    d.tick(256, &[]);
+    assert_eq!(s.ended_by(), None, "the grant holds");
+    d.change_rate(44_100);
+    assert!(s.is_stopped());
+    assert_eq!(
+        s.ended_by(),
+        Some(Event::Changed {
+            id: DeviceId("fake-out".into()),
+            what: Change::Rate(44_100),
+        })
+    );
+    s.close();
+}
+
+#[test]
 fn hot_plug_events_reach_the_watcher_and_a_full_channel_resyncs() {
     let host = FakeHost::default();
     let (sink, rx) = EventSink::channel(1);

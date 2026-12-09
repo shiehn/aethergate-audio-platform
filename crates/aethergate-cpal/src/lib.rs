@@ -974,6 +974,7 @@ impl Host for CpalHost {
         let runner = Runner::new(process, &granted, self.events.lock().unwrap().clone());
         let (counters, stopped, poisoned) =
             (runner.counters(), runner.stopped(), runner.poisoned());
+        let ended = runner.ended();
         let control = runner.control();
         let (watched, closing, gate) = (control.clone(), stopped.clone(), control.clone());
         let calls = counters.clone();
@@ -1116,6 +1117,7 @@ impl Host for CpalHost {
                 }
             }
         })
+        .reporting_end(ended)
         .pausing(move |pause| {
             let (done, answer) = mpsc::sync_channel(1);
             let gone = || host_backend("the device does not answer");

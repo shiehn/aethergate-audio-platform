@@ -228,6 +228,7 @@ impl FakeHost {
         let runner = Runner::new(process, &granted, self.events());
         let (counters, stopped, poisoned) =
             (runner.counters(), runner.stopped(), runner.poisoned());
+        let ended = runner.ended();
         let (control, interrupted) = (runner.control(), runner.interrupted());
         let shared = Arc::new(Mutex::new(Some(runner)));
         let s2 = shared.clone();
@@ -235,6 +236,7 @@ impl FakeHost {
             // Waits for a call in flight (it holds the lock), then drops the runner and the process.
             s2.lock().unwrap().take();
         })
+        .reporting_end(ended)
         .watching_interruption(interrupted);
         Ok((
             stream,
@@ -284,6 +286,7 @@ impl Host for FakeHost {
         let mut runner = Runner::new(process, &granted, self.events());
         let (counters, stopped, poisoned) =
             (runner.counters(), runner.stopped(), runner.poisoned());
+        let ended = runner.ended();
         let control = runner.control();
         let quit = Arc::new(AtomicBool::new(false));
         let q2 = quit.clone();
@@ -327,6 +330,7 @@ impl Host for FakeHost {
             quit.store(true, Ordering::Release);
             let _ = thread.join();
         })
+        .reporting_end(ended)
         .pausing(move |paused| {
             control.set_paused(paused);
             Ok(())

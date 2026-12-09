@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `Stream::ended_by`: the event that broke a stream's grant (a lost or changed device), recorded before the stream
+  stops, so an app that finds the stream stopped reads the cause at once, even if the event itself was dropped.
 - `OpenError::RateNotSet`: an open that may configure the device could not write its sample rate (CoreAudio), so an app
   can tell that from a rate the device did not take (`Unsupported`) or another failure.
 - `aethergate-coreaudio`'s `simulator` feature, off by default and for tests only: `SimulatedCoreAudio` scripts devices

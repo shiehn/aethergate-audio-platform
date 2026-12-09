@@ -569,6 +569,7 @@ impl CoreAudioHost {
         let runner = Runner::new(process, &granted, lock(&self.shared.sink).clone());
         let (counters, stopped, poisoned) =
             (runner.counters(), runner.stopped(), runner.poisoned());
+        let ended = runner.ended();
         let control = runner.control();
         let callback = Arc::new(Callback::new(
             runner,
@@ -653,6 +654,7 @@ impl CoreAudioHost {
                 mine.swap_remove(at);
             }
         })
+        .reporting_end(ended)
         .pausing(move |paused| {
             let (shared, control, callback, is_paused) = &pausing;
             // Held to the end, so that the device is started or stopped once for each change.

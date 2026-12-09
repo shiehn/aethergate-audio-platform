@@ -1,7 +1,7 @@
 //! The traits a backend implements and an app calls, the stream handle, the event channel and the counters.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use crate::{
     BufferSizes, ClockSource, DeviceChoice, DeviceId, DeviceInfo, DeviceSettings, Direction, Event,
@@ -255,6 +255,7 @@ pub struct Stream {
     stopped: Arc<AtomicBool>,
     poisoned: Arc<AtomicBool>,
     interrupted: Option<Arc<AtomicBool>>,
+    ended: Option<Arc<Mutex<Option<Event>>>>,
     pause: Option<Pause>,
     close: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -275,6 +276,7 @@ impl Stream {
             stopped,
             poisoned,
             interrupted: None,
+            ended: None,
             pause: None,
             close: Some(Box::new(close)),
         }
@@ -342,6 +344,21 @@ impl Stream {
     /// entered. The app decides whether to reopen.
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Report why the grant broke through [`Stream::ended_by`] (the runner's [`crate::runner::Runner::ended`] slot).
+    pub fn reporting_end(mut self, ended: Arc<Mutex<Option<Event>>>) -> Stream {
+        self.ended = Some(ended);
+        self
+    }
+
+    /// Why the stream stopped: the event that broke its grant ([`Event::Lost`], [`Event::Changed`]...), recorded
+    /// before [`Stream::is_stopped`] turns true, so an app that finds the stream stopped can read the cause at once,
+    /// without waiting for the event on its sink. `None` while the grant holds, or from a backend that does not report
+    /// it.
+    pub fn ended_by(&self) -> Option<Event> {
+        let slot = self.ended.as_ref()?;
+        slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// A panic in `process` poisoned the stream: every call writes silence until it is closed.
