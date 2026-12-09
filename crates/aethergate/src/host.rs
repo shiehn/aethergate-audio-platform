@@ -38,6 +38,22 @@ pub trait Host {
             what: "reading a device's current settings".into(),
         })
     }
+    /// The names of a device's channels in one direction, in order. A channel the backend cannot name is
+    /// `Output <n>` or `Input <n>`, counted from 1.
+    fn channel_names(&self, id: &DeviceId, direction: Direction) -> Result<Vec<String>, HostError> {
+        let devices = self.devices()?;
+        let dev = devices
+            .iter()
+            .find(|d| &d.id == id)
+            .ok_or(HostError::NoSuchDevice)?;
+        let (count, word) = match direction {
+            Direction::Input => (dev.input_channels, "Input"),
+            _ => (dev.output_channels, "Output"),
+        };
+        Ok((1..=count.unwrap_or(0))
+            .map(|n| format!("{word} {n}"))
+            .collect())
+    }
     /// The buffer sizes a device allows (a driver that dictates them, as ASIO does).
     fn buffer_sizes(&self, id: &DeviceId) -> Result<BufferSizes, HostError> {
         let _ = id;

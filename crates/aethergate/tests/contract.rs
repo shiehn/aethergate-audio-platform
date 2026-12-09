@@ -371,3 +371,30 @@ fn a_normal_thread_class_is_reported_as_asked() {
 fn an_event_channel_of_no_capacity_is_refused() {
     let _ = EventSink::channel(0);
 }
+
+/// Writes silence.
+struct Silence;
+
+impl Process for Silence {
+    fn prepare(&mut self, _: &Granted) {}
+    fn process(&mut self, io: &mut Io<'_>) {
+        io.output.fill(0.0);
+    }
+}
+
+/// The fake device's own period is its script's: `AtMost` above it grants it, below it (and above the floor) refuses.
+#[test]
+fn at_most_a_period_below_the_fakes_refuses() {
+    let host = FakeHost::new(Script::default());
+    let (_, p0, _) = Script::default().defaults;
+    let mut r = OpenRequest::new(Direction::Output);
+    r.period_frames = Want::AtMost(p0 * 2);
+    let s = host.open(&r, Box::new(Silence)).unwrap();
+    assert_eq!(s.granted().period_frames, p0);
+    s.close();
+    r.period_frames = Want::AtMost(p0 / 2);
+    assert!(matches!(
+        host.open(&r, Box::new(Silence)),
+        Err(OpenError::Unsupported { .. })
+    ));
+}

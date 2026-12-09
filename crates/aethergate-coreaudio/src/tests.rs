@@ -41,6 +41,10 @@ struct Sim {
     switched_off: usize,
     switch_offs: usize,
     fail_switch_off: bool,
+    /// The speakers' first stream's terminal type, their data source, and another process's IO on them.
+    terminal: u32,
+    source: Option<u32>,
+    elsewhere: bool,
     /// An input ran without the user's permission.
     prompted: bool,
     running: bool,
@@ -89,6 +93,9 @@ impl Fake {
                 switched_off: 0,
                 switch_offs: 0,
                 fail_switch_off: false,
+                terminal: 0,
+                source: None,
+                elsewhere: false,
                 prompted: false,
                 running: false,
                 access: MicrophoneAccess::Allowed,
@@ -157,6 +164,23 @@ impl Hal for Fake {
     }
     fn transport_type(&mut self, _: hal::DeviceId) -> Result<u32, HalError> {
         Ok(fourcc(b"bltn"))
+    }
+    fn terminal_type(&mut self, dev: hal::DeviceId, _: Direction) -> Result<u32, HalError> {
+        Ok(if dev == MICROPHONE {
+            fourcc(b"micr")
+        } else {
+            self.with(|s| s.terminal)
+        })
+    }
+    fn data_source(&mut self, dev: hal::DeviceId, _: Direction) -> Result<Option<u32>, HalError> {
+        Ok(if dev == MICROPHONE {
+            None
+        } else {
+            self.with(|s| s.source)
+        })
+    }
+    fn running_somewhere(&mut self, dev: hal::DeviceId) -> Result<bool, HalError> {
+        Ok(self.with(|s| (s.running && dev == SPEAKERS) || s.elsewhere))
     }
     fn layout(&mut self, dev: hal::DeviceId, dir: Direction) -> Result<Vec<u32>, HalError> {
         Ok(match (dev, dir) {
@@ -1036,6 +1060,122 @@ fn inputs_that_appear_while_playing_are_switched_off_or_told_once() {
         "it plays on"
     );
     stream.close();
+}
+
+fn speakers(host: &CoreAudioHost) -> aethergate::DeviceInfo {
+    let devices = host.devices().unwrap();
+    devices
+        .into_iter()
+        .find(|d| d.id.0 == format!("sim-{SPEAKERS}"))
+        .unwrap()
+}
+
+#[test]
+fn a_device_says_what_its_sound_comes_out_of() {
+    for (terminal, source, want) in [
+        (fourcc(b"spkr"), None, Terminal::Speaker),
+        (fourcc(b"hdph"), Some(fourcc(b"ispk")), Terminal::Headphones),
+        (0, Some(fourcc(b"ispk")), Terminal::Speaker),
+        (0, Some(fourcc(b"hdpn")), Terminal::Headphones),
+        (fourcc(b"hdmi"), None, Terminal::Digital),
+        (0, None, Terminal::Unknown),
+        (fourcc(b"what"), Some(fourcc(b"what")), Terminal::Unknown),
+    ] {
+        let fake = Fake::new();
+        fake.with(|s| (s.terminal, s.source) = (terminal, source));
+        assert_eq!(speakers(&fake.host()).terminal, want);
+    }
+    let fake = Fake::new();
+    let mic = fake
+        .host()
+        .devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id.0 == format!("sim-{MICROPHONE}"));
+    assert_eq!(mic.unwrap().terminal, Terminal::Microphone);
+}
+
+#[test]
+fn another_process_on_a_device_is_seen_but_never_named_and_ours_is_not_counted() {
+    let fake = Fake::new();
+    let host = fake.host();
+    assert_eq!(speakers(&host).in_use_elsewhere, Some(false));
+    fake.with(|s| s.elsewhere = true);
+    assert_eq!(speakers(&host).in_use_elsewhere, Some(true));
+    fake.with(|s| s.elsewhere = false);
+    // With a stream of ours open, the device's flag cannot tell ours from another's.
+    let stream = host.open(&output(), numbered()).unwrap();
+    assert_eq!(speakers(&host).in_use_elsewhere, None);
+    stream.close();
+    assert_eq!(speakers(&host).in_use_elsewhere, Some(false));
+}
+
+#[test]
+fn channels_are_named_by_the_device_or_numbered() {
+    let fake = Fake::new();
+    fake.with(|s| s.layout = vec![4]);
+    let host = fake.host();
+    let id = DeviceId(format!("sim-{SPEAKERS}"));
+    let names = host.channel_names(&id, Direction::Output).unwrap();
+    assert_eq!(names, ["Main L", "Output 2", "Output 3", "Output 4"]);
+    let mic = DeviceId(format!("sim-{MICROPHONE}"));
+    assert_eq!(
+        host.channel_names(&mic, Direction::Input).unwrap(),
+        ["Input 1"]
+    );
+    let none = DeviceId("sim-none".into());
+    assert!(matches!(
+        host.channel_names(&none, Direction::Output),
+        Err(HostError::NoSuchDevice)
+    ));
+}
+
+#[test]
+fn at_most_takes_the_devices_own_value_or_refuses_above_it() {
+    let fake = Fake::new();
+    let mut req = output();
+    req.period_frames = Want::AtMost(512);
+    let stream = fake.host().open(&req, numbered()).unwrap();
+    assert_eq!(
+        stream.granted().period_frames,
+        128,
+        "the device's own block"
+    );
+    stream.close();
+    req.period_frames = Want::AtMost(64);
+    assert!(matches!(
+        fake.host().open(&req, numbered()),
+        Err(OpenError::Unsupported { .. })
+    ));
+    req.period_frames = Want::AtMost(16);
+    assert!(matches!(
+        fake.host().open(&req, numbered()),
+        Err(OpenError::BelowFloor { .. })
+    ));
+    req.period_frames = Want::Any;
+    req.rate = Want::AtMost(96_000);
+    let stream = fake.host().open(&req, numbered()).unwrap();
+    assert_eq!(stream.granted().rate, 48_000);
+    stream.close();
+    req.rate = Want::AtMost(44_100);
+    assert!(matches!(
+        fake.host().open(&req, numbered()),
+        Err(OpenError::Unsupported { .. })
+    ));
+    req.rate = Want::Any;
+    req.channels = Want::AtMost(1);
+    let stream = fake.host().open(&req, numbered()).unwrap();
+    assert_eq!(stream.granted().channels, 1);
+    stream.close();
+    req.channels = Want::AtMost(0);
+    assert!(matches!(
+        fake.host().open(&req, numbered()),
+        Err(OpenError::Unsupported { .. })
+    ));
+    assert!(
+        fake.with(|s| s.writes.is_empty()),
+        "nothing is written to the device"
+    );
 }
 
 /// A host alone, and every other test here, loads nothing.

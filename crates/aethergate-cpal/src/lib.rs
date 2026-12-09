@@ -353,6 +353,11 @@ fn negotiate(req: &OpenRequest, offer: &Offer) -> Result<Plan, OpenError> {
         }
         Want::Require(r) => r,
         Want::Prefer(r) if offered(r) && (r == r0 || may_configure) => r,
+        Want::AtMost(r) if r0 > r => {
+            return Err(unsupported(format!(
+                "at most {r} Hz on a device running at {r0} Hz"
+            )));
+        }
         _ if offered(r0) => r0,
         _ => ranges
             .first()
@@ -376,6 +381,16 @@ fn negotiate(req: &OpenRequest, offer: &Offer) -> Result<Plan, OpenError> {
             .copied()
             .min_by_key(|x| (i32::from(*x) - i32::from(c)).abs())
             .ok_or_else(|| unsupported("any channel count"))?,
+        Want::AtMost(c)
+            if channel_set.contains(&offer.current_channels) && offer.current_channels <= c =>
+        {
+            offer.current_channels
+        }
+        Want::AtMost(c) => *channel_set
+            .iter()
+            .rev()
+            .find(|x| **x <= c && **x > 0)
+            .ok_or_else(|| unsupported(format!("at most {c} channels")))?,
         _ if channel_set.contains(&offer.current_channels) => offer.current_channels,
         _ => *channel_set
             .first()
@@ -399,7 +414,17 @@ fn negotiate(req: &OpenRequest, offer: &Offer) -> Result<Plan, OpenError> {
             )));
         }
         Want::Require(p) => p,
+        Want::AtMost(p) if aethergate::below_floor(p, rate) => {
+            let period_ns = u64::from(p) * 1_000_000_000 / u64::from(rate.max(1));
+            return Err(OpenError::BelowFloor { period_ns });
+        }
         _ if low > hi => return Err(unsupported("a period at or above the floor")),
+        Want::AtMost(p) if low > p => {
+            return Err(unsupported(format!(
+                "a period of at most {p} frames (the device takes {lo}..={hi})"
+            )));
+        }
+        Want::AtMost(p) => DEFAULT_PERIOD_FRAMES.min(p).clamp(low, hi),
         Want::Prefer(p) => p.clamp(low, hi),
         _ => DEFAULT_PERIOD_FRAMES.clamp(low, hi),
     };

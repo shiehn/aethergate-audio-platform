@@ -10,7 +10,7 @@ use aethergate::runner::{Runner, RunnerControl};
 use aethergate::{
     Change, Configure, Counters, DeviceChoice, DeviceId, DeviceInfo, DeviceSettings, Direction,
     Event, EventSink, Granted, Host, HostError, Mode, OpenError, OpenRequest, Process, RoleReport,
-    SampleFormat, Stream, Transport, Want, Watch, below_floor,
+    SampleFormat, Stream, Terminal, Transport, Want, Watch, below_floor,
 };
 
 use crate::callback::Callback;
@@ -37,6 +37,8 @@ struct Shared {
     hal: Mutex<Box<dyn Hal>>,
     /// The newest watch's sink: an open stream's events go there.
     sink: Mutex<Option<EventSink>>,
+    /// The devices this host has a stream open on, once for each stream.
+    mine: Mutex<Vec<hal::DeviceId>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,6 +97,7 @@ impl CoreAudioHost {
             shared: Arc::new(Shared {
                 hal: Mutex::new(hal),
                 sink: Mutex::new(None),
+                mine: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -134,6 +137,40 @@ fn offers(ranges: &[(f64, f64)], rate: u32) -> bool {
     ranges
         .iter()
         .any(|&(lo, hi)| (lo..=hi).contains(&f64::from(rate)))
+}
+
+/// A device's terminal in a direction: its first stream's terminal type, else its data source (a built-in output that
+/// switches between its speaker and the headphone jack names it there).
+fn terminal(hal: &mut dyn Hal, dev: hal::DeviceId, dir: Direction) -> Terminal {
+    const BY_TYPE: [(&[u8; 4], Terminal); 12] = [
+        (b"spkr", Terminal::Speaker),
+        (b"lfes", Terminal::Speaker),
+        (b"rspk", Terminal::Speaker),
+        (b"hdph", Terminal::Headphones),
+        (b"line", Terminal::Line),
+        (b"spdf", Terminal::Digital),
+        (b"hdmi", Terminal::Digital),
+        (b"dprt", Terminal::Digital),
+        (b"micr", Terminal::Microphone),
+        (b"hmic", Terminal::Microphone),
+        (b"rmic", Terminal::Microphone),
+        (b"tty_", Terminal::Unknown),
+    ];
+    const BY_SOURCE: [(&[u8; 4], Terminal); 4] = [
+        (b"ispk", Terminal::Speaker),
+        (b"espk", Terminal::Speaker),
+        (b"hdpn", Terminal::Headphones),
+        (b"imic", Terminal::Microphone),
+    ];
+    let code = hal.terminal_type(dev, dir).unwrap_or(0);
+    if let Some((_, t)) = BY_TYPE.iter().find(|(c, _)| fourcc(c) == code) {
+        return *t;
+    }
+    let source = hal.data_source(dev, dir).ok().flatten();
+    BY_SOURCE
+        .iter()
+        .find(|(c, _)| Some(fourcc(c)) == source)
+        .map_or(Terminal::Unknown, |(_, t)| *t)
 }
 
 fn transport(code: u32) -> Transport {
@@ -239,6 +276,13 @@ impl Host for CoreAudioHost {
             info.transport = hal
                 .transport_type(dev)
                 .map_or(Transport::Unknown, transport);
+            info.terminal = terminal(hal, dev, info.directions[0]);
+            // The device's flag counts this process too, so with a stream of ours open it cannot tell: `None`.
+            info.in_use_elsewhere = if lock(&self.shared.mine).contains(&dev) {
+                None
+            } else {
+                hal.running_somewhere(dev).ok()
+            };
             found.push(info);
         }
         Ok(found)
@@ -270,6 +314,19 @@ impl Host for CoreAudioHost {
             text: e.to_string(),
         })?;
         Ok(Watch::new(move || ticker.stop()))
+    }
+
+    fn channel_names(&self, id: &DeviceId, direction: Direction) -> Result<Vec<String>, HostError> {
+        let mut hal = lock(&self.shared.hal);
+        let hal = &mut **hal;
+        let dev = find(hal, id)
+            .map_err(host_error)?
+            .ok_or(HostError::NoSuchDevice)?;
+        let total = channels(hal, dev, direction).map_err(host_error)?;
+        if direction == Direction::Input {
+            return Ok((1..=total).map(|n| format!("Input {n}")).collect());
+        }
+        hal::channel_names(hal, dev, total).map_err(host_error)
     }
 
     fn current(
@@ -372,6 +429,8 @@ impl Plan {
             ));
         }
         let channels = match req.channels {
+            Want::AtMost(0) => return Err(unsupported("at most 0 channels")),
+            Want::AtMost(c) => c.min(most),
             Want::Prefer(c) => c.clamp(1, most),
             Want::Require(c) if c == 0 || c > most => {
                 return Err(unsupported(format!("{c} channels on a device with {most}")));
@@ -381,6 +440,13 @@ impl Plan {
         };
 
         let own = hal.nominal_sample_rate(dev).map_err(open_error)?.round() as u32;
+        if let Want::AtMost(r) = req.rate
+            && own > r
+        {
+            return Err(unsupported(format!(
+                "at most {r} Hz on a device running at {own} Hz"
+            )));
+        }
         let (wanted, required) = match req.rate {
             Want::Prefer(r) => (r, false),
             Want::Require(r) => (r, true),
@@ -401,6 +467,18 @@ impl Plan {
         }
         let rate = if may_set { wanted } else { own };
 
+        if let Want::AtMost(p) = req.period_frames {
+            if below_floor(p, rate) {
+                let period_ns = u64::from(p) * 1_000_000_000 / u64::from(rate.max(1));
+                return Err(OpenError::BelowFloor { period_ns });
+            }
+            let block = hal.buffer_frame_size(dev).map_err(open_error)?;
+            if block > p {
+                return Err(unsupported(format!(
+                    "a period of at most {p} frames on a device using {block}"
+                )));
+            }
+        }
         if let Want::Require(p) = req.period_frames {
             if below_floor(p, rate) {
                 let period_ns = u64::from(p) * 1_000_000_000 / u64::from(rate.max(1));
@@ -561,10 +639,15 @@ impl CoreAudioHost {
                 });
             }
         };
+        lock(&self.shared.mine).push(dev);
         Ok(Stream::new(granted, counters, stopped, poisoned, move || {
             ticker.stop();
             open.close(&mut **lock(&shared.hal));
             lock(&check).count();
+            let mut mine = lock(&shared.mine);
+            if let Some(at) = mine.iter().position(|d| *d == dev) {
+                mine.swap_remove(at);
+            }
         })
         .pausing(move |paused| {
             let (shared, control, callback, is_paused) = &pausing;

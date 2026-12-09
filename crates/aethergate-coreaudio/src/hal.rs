@@ -196,6 +196,12 @@ pub(crate) trait Hal: Send {
     fn name(&mut self, dev: DeviceId) -> Result<String, HalError>;
     /// The transport type's four-character code.
     fn transport_type(&mut self, dev: DeviceId) -> Result<u32, HalError>;
+    /// The terminal type's four-character code of the device's first stream in this direction (0: unknown).
+    fn terminal_type(&mut self, dev: DeviceId, dir: Direction) -> Result<u32, HalError>;
+    /// The current data source's four-character code in this direction; `None` when the device has none.
+    fn data_source(&mut self, dev: DeviceId, dir: Direction) -> Result<Option<u32>, HalError>;
+    /// Whether some process runs IO on the device now (this one included).
+    fn running_somewhere(&mut self, dev: DeviceId) -> Result<bool, HalError>;
     /// The channels of each buffer in this direction.
     fn layout(&mut self, dev: DeviceId, dir: Direction) -> Result<Vec<u32>, HalError>;
     /// Whether every stream in this direction uses native packed 32-bit float samples.

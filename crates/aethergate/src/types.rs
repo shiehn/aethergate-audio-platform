@@ -33,6 +33,24 @@ pub enum Transport {
     Unknown,
 }
 
+/// What a device's sound comes out of or goes into, as a hint: tells a built-in speaker from the headphone jack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Terminal {
+    /// A loudspeaker, built in or not.
+    Speaker,
+    /// Headphones or a headset.
+    Headphones,
+    /// A line-level connection.
+    Line,
+    /// A digital connection (S/PDIF, HDMI, DisplayPort).
+    Digital,
+    /// A microphone.
+    Microphone,
+    /// Not known: the backend cannot tell.
+    Unknown,
+}
+
 /// One device, as a host enumerates it. Platform-only facts live in a backend's own extension, never here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -53,6 +71,10 @@ pub struct DeviceInfo {
     pub is_default: bool,
     /// How it is attached.
     pub transport: Transport,
+    /// What its sound comes out of or goes into, for its first direction.
+    pub terminal: Terminal,
+    /// Whether another process runs audio on it now. `None`: the backend cannot tell. It never says which process.
+    pub in_use_elsewhere: Option<bool>,
 }
 
 impl DeviceInfo {
@@ -67,6 +89,8 @@ impl DeviceInfo {
             rates: Vec::new(),
             is_default: false,
             transport: Transport::Unknown,
+            terminal: Terminal::Unknown,
+            in_use_elsewhere: None,
         }
     }
 }
@@ -75,6 +99,9 @@ impl DeviceInfo {
 /// - `Any`: the device's own value (for the period, at least the floor: [`crate::floor_period_frames`]).
 /// - `Prefer(v)`: `v` where the device allows it, otherwise the nearest value it allows (for the period, a wish below
 ///   the floor becomes the floor period), never a refusal; [`Granted`] shows what was given.
+/// - `AtMost(v)`: the device's own value when it is at most `v`; above `v` the open is refused, as for `Require`
+///   (channels: the device's first `v` channels when it has more). For a period, a graph built for `v` frames can then
+///   run in calls of `v` frames or fewer.
 /// - `Require(v)`: exactly `v`, or the open is refused and nothing stays open: [`crate::OpenError::Unsupported`], or
 ///   [`crate::OpenError::BelowFloor`] for a period under [`crate::FLOOR_PERIOD_NS`]. Under [`Configure::ReadOnly`] a
 ///   required rate other than the one the device runs at is refused too (meeting it would change a shared setting).
@@ -87,6 +114,8 @@ pub enum Want<T> {
     Prefer(T),
     /// This, or the open is refused ([`crate::OpenError::Unsupported`]) and nothing stays open.
     Require(T),
+    /// The device's own value when it is at most this; above it, refused as for `Require`.
+    AtMost(T),
 }
 
 /// Which device an open asks for.

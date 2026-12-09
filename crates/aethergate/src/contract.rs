@@ -196,6 +196,44 @@ pub fn negotiation<H: Host>(host: &H, e: &Expect) {
     r.rate = Want::Prefer(e.unsupported_rate);
     let s = open_ok(host, &r, probe(0).0);
     s.close();
+    // AtMost: the device's own value when it is at most the limit, refused above it, BelowFloor below the floor.
+    let s = open_ok(host, &e.request(), probe(0).0);
+    let own = s.granted().clone();
+    s.close();
+    let mut r = e.request();
+    r.period_frames = Want::AtMost(own.period_frames);
+    r.rate = Want::AtMost(own.rate);
+    let s = open_ok(host, &r, probe(0).0);
+    let g = s.granted().clone();
+    s.close();
+    assert!(
+        g.period_frames <= own.period_frames && g.rate == own.rate,
+        "{name}: AtMost the device's own values grants them ({g:?} against {own:?})"
+    );
+    let mut r = e.request();
+    r.period_frames = Want::AtMost(1);
+    assert!(
+        matches!(host.open(&r, probe(0).0), Err(OpenError::BelowFloor { .. })),
+        "{name}: AtMost a period below the floor is refused"
+    );
+    let mut r = e.request();
+    r.rate = Want::AtMost(own.rate - 1);
+    assert!(
+        matches!(
+            host.open(&r, probe(0).0),
+            Err(OpenError::Unsupported { .. })
+        ),
+        "{name}: AtMost a rate below the device's is refused"
+    );
+    let mut r = e.request();
+    r.channels = Want::AtMost(0);
+    assert!(
+        matches!(
+            host.open(&r, probe(0).0),
+            Err(OpenError::Unsupported { .. })
+        ),
+        "{name}: AtMost 0 channels is refused"
+    );
 }
 
 /// A stream plays: `process` is called with at most `max_frames_per_call` frames, the counters move, the first call

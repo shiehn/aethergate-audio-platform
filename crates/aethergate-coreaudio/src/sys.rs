@@ -35,6 +35,9 @@ const OBJ_NAME: u32 = fourcc(b"lnam");
 const OBJ_ELEMENT_NAME: u32 = fourcc(b"lchn");
 const DEV_UID: u32 = fourcc(b"uid ");
 const DEV_TRANSPORT: u32 = fourcc(b"tran");
+const DEV_DATA_SOURCE: u32 = fourcc(b"ssrc");
+const DEV_RUNNING_SOMEWHERE: u32 = fourcc(b"gone");
+const STREAM_TERMINAL: u32 = fourcc(b"term");
 const DEV_ALIVE: u32 = fourcc(b"livn");
 const DEV_HOG: u32 = fourcc(b"oink");
 const DEV_CLOCK_DOMAIN: u32 = fourcc(b"clkd");
@@ -588,6 +591,22 @@ impl Hal for CoreAudio {
 
     fn name(&mut self, dev: DeviceId) -> Result<String, HalError> {
         self.get_string_at(dev, OBJ_NAME, SCOPE_GLOBAL, ELEMENT_MAIN)
+    }
+
+    fn terminal_type(&mut self, dev: DeviceId, dir: Direction) -> Result<u32, HalError> {
+        let Some(&stream) = self.get_u32_list(dev, DEV_STREAMS, scope(dir))?.first() else {
+            return Ok(0);
+        };
+        self.get_u32(stream, STREAM_TERMINAL, SCOPE_GLOBAL)
+    }
+
+    fn data_source(&mut self, dev: DeviceId, dir: Direction) -> Result<Option<u32>, HalError> {
+        // A device without the property answers an error: it has no data source, which is an ordinary answer.
+        Ok(self.get_u32(dev, DEV_DATA_SOURCE, scope(dir)).ok())
+    }
+
+    fn running_somewhere(&mut self, dev: DeviceId) -> Result<bool, HalError> {
+        Ok(self.get_u32(dev, DEV_RUNNING_SOMEWHERE, SCOPE_GLOBAL)? != 0)
     }
 
     fn transport_type(&mut self, dev: DeviceId) -> Result<u32, HalError> {

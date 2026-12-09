@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `DeviceInfo::terminal` (a speaker, headphones, line, digital, a microphone) and `DeviceInfo::in_use_elsewhere` (another process
+  runs audio on the device; it never says which), `Want::AtMost` (the device's own value up to a limit), and
+  `Host::channel_names`. Backends that cannot tell say `Unknown` or `None`.
 - While a Mac device plays, its inputs are switched off.
 - Input on macOS: opened only when the user has allowed the microphone, with the device's own count of lost frames, its capture
   time and its clock domain. `Counters::input_silent_frames` shows when no sound is arriving.

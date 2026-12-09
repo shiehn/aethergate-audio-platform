@@ -124,6 +124,11 @@ impl FakeHost {
             }
             Want::Prefer(r) if offered(r) && (r == r0 || may_configure) => r,
             Want::Require(r) => r,
+            Want::AtMost(r) if r0 > r => {
+                return Err(OpenError::Unsupported {
+                    what: format!("at most {r} Hz on a device running at {r0} Hz"),
+                });
+            }
             _ => r0,
         };
         let floor = crate::floor_period_frames(rate);
@@ -141,6 +146,18 @@ impl FakeHost {
                 return Err(OpenError::BelowFloor { period_ns: 0 });
             }
             Want::Prefer(p) => p.max(floor),
+            Want::AtMost(p) if crate::below_floor(p, rate) => {
+                let period_ns = u64::from(p) * 1_000_000_000 / u64::from(rate.max(1));
+                return Err(OpenError::BelowFloor { period_ns });
+            }
+            Want::AtMost(p) if p0.max(floor) > p => {
+                return Err(OpenError::Unsupported {
+                    what: format!(
+                        "a period of at most {p} frames on a device using {}",
+                        p0.max(floor)
+                    ),
+                });
+            }
             _ => p0.max(floor),
         };
         let max_ch = match req.direction {
@@ -155,6 +172,12 @@ impl FakeHost {
                 });
             }
             Want::Require(c) | Want::Prefer(c) => c.min(max_ch).max(1),
+            Want::AtMost(0) => {
+                return Err(OpenError::Unsupported {
+                    what: "at most 0 channels".into(),
+                });
+            }
+            Want::AtMost(c) => c0.min(max_ch).min(c),
             _ => c0.min(max_ch),
         };
         Ok(Granted {
