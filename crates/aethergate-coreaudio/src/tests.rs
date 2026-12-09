@@ -935,6 +935,11 @@ fn current_reads_the_latency_and_clock_domain_without_opening() {
         (Some(31 + 9), Some(17), None),
         "0 is an unknown domain"
     );
+    assert_eq!(
+        (mic.shared_cycle, mic.server_mediated),
+        (Some(true), Some(false)),
+        "as an open would grant them"
+    );
     assert!(
         fake.sim.calls().is_empty(),
         "nothing was opened: {:?}",

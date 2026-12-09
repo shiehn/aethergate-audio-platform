@@ -364,6 +364,9 @@ impl Host for CoreAudioHost {
             block,
         );
         settings.clock_domain = hal.clock_domain(dev).ok().filter(|d| *d != 0);
+        // As an open would grant them: one IO cycle per device, direct access.
+        settings.shared_cycle = Some(true);
+        settings.server_mediated = Some(false);
         Ok(settings)
     }
 

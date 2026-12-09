@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `DeviceSettings::shared_cycle` and `DeviceSettings::server_mediated`, read without opening (CoreAudio), so an input
+  can be probed with `Host::current` and never started.
 - Input facts: `LatencyReport::input_safety_frames`, and `input_device_frames` no longer includes the safety offset (as
   for output); `Granted::capture_time`, true where an input call's `IoTime::host_ns` is the device's own capture time
   (CoreAudio); `DeviceSettings` carries the latency report and clock domain, read without opening (CoreAudio); and

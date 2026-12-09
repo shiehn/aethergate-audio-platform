@@ -280,6 +280,11 @@ pub struct DeviceSettings {
     pub latency: LatencyReport,
     /// Its clock domain ([`Granted::clock_domain`]), when known without opening.
     pub clock_domain: Option<u32>,
+    /// Whether its input and output run in one IO cycle ([`Granted::shared_cycle`]), when known without opening.
+    pub shared_cycle: Option<bool>,
+    /// Whether a sound server stands between a stream and the device ([`Granted::server_mediated`]), when known
+    /// without opening.
+    pub server_mediated: Option<bool>,
 }
 
 impl DeviceSettings {
@@ -291,6 +296,8 @@ impl DeviceSettings {
             channels,
             latency: LatencyReport::default(),
             clock_domain: None,
+            shared_cycle: None,
+            server_mediated: None,
         }
     }
 }
