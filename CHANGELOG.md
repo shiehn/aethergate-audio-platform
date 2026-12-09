@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `aethergate-coreaudio`'s `simulator` feature, off by default and for tests only: `SimulatedCoreAudio` scripts devices
+  in CoreAudio's terms (stream layouts, rates, block, terminal and data source codes, hog mode, another process's IO,
+  unplugging, overloads, failing calls), and `CoreAudioHost::simulated` puts a real `CoreAudioHost` over them, on any
+  platform. An app's tests then run this crate's own stream code without hardware. The crate's own tests use it too.
 - `aethergate-wasapi`: input on Windows, shared and event-driven, on the stream's own thread. Lost frames come from the device's
   own position, and are marked as estimated when Windows flags the timestamps; an endpoint that disappears, fails or stops
   delivering stops the stream with `Event::Lost`. An input opens only when the privacy settings let the app use the

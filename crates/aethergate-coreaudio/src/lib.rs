@@ -14,7 +14,9 @@
 //!   called is lost after a second.
 //! - **Not yet:** choosing the buffer size, workgroups.
 //!
-//! The logic is portable and tested on a simulated device. `CoreAudioHost`, the real one, exists on macOS only.
+//! The logic is portable and tested on a simulated device. `CoreAudioHost::new`, the real one, exists on macOS only.
+//! With the `simulator` feature (off by default, for tests only), its `simulator` module scripts devices behind
+//! `CoreAudioHost::simulated` on any platform, so an app's tests run this crate's own stream code without hardware.
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -22,12 +24,14 @@
 mod callback;
 mod hal;
 mod host;
+#[cfg(any(test, feature = "simulator"))]
+pub mod simulator;
 #[cfg(target_os = "macos")]
 mod sys;
 #[cfg(test)]
 mod tests;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test, feature = "simulator"))]
 pub use hal::MicrophoneAccess;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test, feature = "simulator"))]
 pub use host::CoreAudioHost;

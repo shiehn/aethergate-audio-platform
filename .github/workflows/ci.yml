@@ -25,6 +25,9 @@ jobs:
       - run: cd "$RUNNER_TEMP" && cargo install --locked cargo-deny@0.22.2
       - run: cargo deny check
       - run: cargo test --workspace --locked --no-fail-fast -- --test-threads 2
+      - run: cargo clippy -p aethergate-coreaudio --features simulator --all-targets --locked -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc -p aethergate-coreaudio --features simulator --no-deps --locked
+      - run: cargo test -p aethergate-coreaudio --features simulator --doc --locked
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 60

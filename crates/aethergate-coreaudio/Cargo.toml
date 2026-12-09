@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# A simulated CoreAudio behind `CoreAudioHost::simulated`, for tests only: an app's tests run this crate's stream code
+# without hardware. Never in a shipped build.
+simulator = []
+
 [dependencies]
 aethergate.workspace = true
 runecraft-rt.workspace = true

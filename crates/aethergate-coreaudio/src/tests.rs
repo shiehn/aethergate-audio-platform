@@ -1,411 +1,110 @@
-//! The backend on a simulated device. No CoreAudio function is called.
+//! The backend on a simulated device ([`crate::simulator`]). No CoreAudio function is called.
 
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use aethergate::contract::{self, Expect};
 use aethergate::runner::install_realtime_panic_hook;
 use aethergate::*;
 
-use crate::hal::{
-    self, Cycle, Hal, HalError, Handler, Input, IoProcId, Latency, ListenerId, MicrophoneAccess,
-    Output, RawBuffer, Stamp, fourcc,
-};
+use crate::hal::MicrophoneAccess;
 use crate::host::CoreAudioHost;
+use crate::simulator::{Drive, SimCall, SimDevice, SimFailure, SimId, SimulatedCoreAudio};
 
 #[global_allocator]
 static GUARD: runecraft_rt::alloc_guard::GuardedAlloc = runecraft_rt::alloc_guard::GuardedAlloc;
 
-const SPEAKERS: u32 = 41;
-const MICROPHONE: u32 = 7;
+const SPEAKERS: &str = "sim-41";
+const MICROPHONE: &str = "sim-7";
 
-/// The running device thread and its stop flag.
-type Running = Option<(Arc<AtomicBool>, JoinHandle<()>)>;
-/// A change made to the device, and the event it should post.
-type Case = (fn(&mut Sim), Event);
+/// A change made to the speakers, and the event it should post.
+type Case = (fn(&mut SimDevice), Event);
 
-struct Sim {
-    alive: bool,
-    rate: f64,
-    block: u32,
-    /// Frames in each call, when the device gives more than its block.
-    oversized: Option<usize>,
-    layout: Vec<u32>,
-    input_layout: Vec<u32>,
-    /// What the speakers have as inputs, and the microphone as outputs: none, unless it is a combined device.
-    other_layout: Vec<u32>,
-    /// How many of those streams the callback has switched off.
-    switched_off: usize,
-    switch_offs: usize,
-    fail_switch_off: bool,
-    /// The speakers' first stream's terminal type, their data source, and another process's IO on them.
-    terminal: u32,
-    source: Option<u32>,
-    elsewhere: bool,
-    /// An input ran without the user's permission.
-    prompted: bool,
-    running: bool,
-    access: MicrophoneAccess,
-    /// The input gives exact zeros.
-    quiet: bool,
-    /// The device stops calling, and says nothing.
-    stall: bool,
-    /// Which HAL calls touched the microphone's settings or callbacks.
-    microphone_used: bool,
-    hog: i32,
-    is_f32: bool,
-    stuck_rate: bool,
-    extra_device: bool,
-    fail_create: bool,
-    fail_start: bool,
-    fail_stop: bool,
-    handler: Option<Arc<dyn Handler>>,
-    overloads: Option<Arc<AtomicU64>>,
-    /// The order of registrations and removals.
-    log: Vec<&'static str>,
-    writes: Vec<f64>,
-}
-
+/// The simulator with the devices every test starts from: built-in stereo speakers (the default output, whose channel
+/// 1 is named) and a built-in mono microphone (the default input).
 #[derive(Clone)]
 struct Fake {
-    sim: Arc<Mutex<Sim>>,
-    /// The last cycle's samples, one buffer after another.
-    heard: Arc<Mutex<Vec<f32>>>,
-    /// Frames the device's clock skips before its next cycle.
-    skip: Arc<AtomicU64>,
-    run: Arc<Mutex<Running>>,
+    sim: SimulatedCoreAudio,
+    speakers: SimId,
+    mic: SimId,
 }
 
 impl Fake {
     fn new() -> Fake {
-        Fake {
-            sim: Arc::new(Mutex::new(Sim {
-                alive: true,
-                rate: 48_000.0,
-                block: 128,
-                oversized: None,
-                layout: vec![2],
-                input_layout: vec![1],
-                other_layout: vec![],
-                switched_off: 0,
-                switch_offs: 0,
-                fail_switch_off: false,
-                terminal: 0,
-                source: None,
-                elsewhere: false,
-                prompted: false,
-                running: false,
-                access: MicrophoneAccess::Allowed,
-                quiet: false,
-                stall: false,
-                microphone_used: false,
-                hog: -1,
-                is_f32: true,
-                stuck_rate: false,
-                extra_device: false,
-                fail_create: false,
-                fail_start: false,
-                fail_stop: false,
-                handler: None,
-                overloads: None,
-                log: Vec::new(),
-                writes: Vec::new(),
-            })),
-            heard: Arc::default(),
-            skip: Arc::default(),
-            run: Arc::default(),
+        let sim = SimulatedCoreAudio::default();
+        let mut speakers = SimDevice::output(SPEAKERS, "Simulated speakers", 2);
+        let mut mic = SimDevice::input(MICROPHONE, "Simulated microphone", 1);
+        for d in [&mut speakers, &mut mic] {
+            d.transport = *b"bltn";
+            (
+                d.latency_frames,
+                d.safety_offset_frames,
+                d.stream_latency_frames,
+            ) = (31, 17, 9);
         }
-    }
-
-    fn with<T>(&self, f: impl FnOnce(&mut Sim) -> T) -> T {
-        f(&mut self.sim.lock().unwrap())
+        (speakers.channel_names, speakers.clock_domain) = (vec!["Main L".into()], 5);
+        mic.input_terminal = Some(*b"micr");
+        let (speakers, mic) = (sim.add(speakers), sim.add(mic));
+        sim.set_default(Direction::Output, Some(speakers));
+        sim.set_default(Direction::Input, Some(mic));
+        Fake { sim, speakers, mic }
     }
 
     fn host(&self) -> CoreAudioHost {
-        CoreAudioHost::over(Box::new(self.clone()))
+        CoreAudioHost::simulated(&self.sim)
     }
 
-    fn halt(&self) {
-        if let Some((stop, thread)) = self.run.lock().unwrap().take() {
-            stop.store(true, Ordering::Release);
-            thread.join().unwrap();
-        }
+    fn speakers<T>(&self, f: impl FnOnce(&mut SimDevice) -> T) -> T {
+        self.sim.edit(self.speakers, f)
     }
-}
 
-const FAILED: HalError = HalError::Status {
-    call: "a simulated call",
-    status: -50,
-};
+    fn mic<T>(&self, f: impl FnOnce(&mut SimDevice) -> T) -> T {
+        self.sim.edit(self.mic, f)
+    }
 
-impl Hal for Fake {
-    fn devices(&mut self) -> Result<Vec<hal::DeviceId>, HalError> {
-        Ok(if self.with(|s| s.extra_device) {
-            vec![SPEAKERS, 7, 50]
-        } else {
-            vec![SPEAKERS, 7]
-        })
+    /// The registrations and removals, in order.
+    fn log(&self) -> Vec<&'static str> {
+        self.sim
+            .calls()
+            .iter()
+            .filter_map(|c| match c {
+                SimCall::CreateIoProc(_) => Some("create"),
+                SimCall::SwitchOff(..) => Some("switch off"),
+                SimCall::Start(_) => Some("start"),
+                SimCall::Stop(_) => Some("stop"),
+                SimCall::DestroyIoProc(_) => Some("destroy"),
+                SimCall::Listen(_) => Some("listen"),
+                SimCall::Unlisten(_) => Some("unlisten"),
+                _ => None,
+            })
+            .collect()
     }
-    fn default_device(&mut self, dir: Direction) -> Result<hal::DeviceId, HalError> {
-        Ok(if dir == Direction::Input {
-            MICROPHONE
-        } else {
-            SPEAKERS
-        })
-    }
-    fn uid(&mut self, dev: hal::DeviceId) -> Result<String, HalError> {
-        Ok(format!("sim-{dev}"))
-    }
-    fn name(&mut self, _: hal::DeviceId) -> Result<String, HalError> {
-        Ok("Simulated speakers".into())
-    }
-    fn transport_type(&mut self, _: hal::DeviceId) -> Result<u32, HalError> {
-        Ok(fourcc(b"bltn"))
-    }
-    fn terminal_type(&mut self, dev: hal::DeviceId, _: Direction) -> Result<u32, HalError> {
-        Ok(if dev == MICROPHONE {
-            fourcc(b"micr")
-        } else {
-            self.with(|s| s.terminal)
-        })
-    }
-    fn data_source(&mut self, dev: hal::DeviceId, _: Direction) -> Result<Option<u32>, HalError> {
-        Ok(if dev == MICROPHONE {
-            None
-        } else {
-            self.with(|s| s.source)
-        })
-    }
-    fn running_somewhere(&mut self, dev: hal::DeviceId) -> Result<bool, HalError> {
-        Ok(self.with(|s| (s.running && dev == SPEAKERS) || s.elsewhere))
-    }
-    fn layout(&mut self, dev: hal::DeviceId, dir: Direction) -> Result<Vec<u32>, HalError> {
-        Ok(match (dev, dir) {
-            (MICROPHONE, Direction::Input) => self.with(|s| s.input_layout.clone()),
-            (MICROPHONE, _) | (_, Direction::Input) => self.with(|s| s.other_layout.clone()),
-            _ => self.with(|s| s.layout.clone()),
-        })
-    }
-    fn is_f32(&mut self, _: hal::DeviceId, _: Direction) -> Result<bool, HalError> {
-        Ok(self.with(|s| s.is_f32))
-    }
-    fn output_channel_name(&mut self, _: hal::DeviceId, channel: u32) -> Result<String, HalError> {
-        Ok(if channel == 1 {
-            "Main L".into()
-        } else {
-            String::new()
-        })
-    }
-    fn nominal_sample_rate(&mut self, _: hal::DeviceId) -> Result<f64, HalError> {
-        Ok(self.with(|s| s.rate))
-    }
-    fn available_nominal_sample_rates(
-        &mut self,
-        _: hal::DeviceId,
-    ) -> Result<Vec<(f64, f64)>, HalError> {
-        Ok(vec![(44_100.0, 44_100.0), (48_000.0, 48_000.0)])
-    }
-    fn set_nominal_sample_rate(&mut self, _: hal::DeviceId, hz: f64) -> Result<(), HalError> {
-        self.with(|s| {
-            s.writes.push(hz);
-            if !s.stuck_rate {
-                s.rate = hz;
-            }
-        });
-        Ok(())
-    }
-    fn buffer_frame_size(&mut self, _: hal::DeviceId) -> Result<u32, HalError> {
-        Ok(self.with(|s| s.block))
-    }
-    fn latency(&mut self, _: hal::DeviceId, _: Direction) -> Result<Latency, HalError> {
-        Ok(Latency {
-            device: 31,
-            safety_offset: 17,
-            stream: 9,
-        })
-    }
-    fn clock_domain(&mut self, dev: hal::DeviceId) -> Result<u32, HalError> {
-        Ok(if dev == MICROPHONE { 0 } else { 5 })
-    }
-    fn microphone_access(&mut self) -> Result<MicrophoneAccess, HalError> {
-        Ok(self.with(|s| s.access))
-    }
-    fn hog_mode_owner(&mut self, _: hal::DeviceId) -> Result<i32, HalError> {
-        Ok(self.with(|s| s.hog))
-    }
-    fn is_alive(&mut self, _: hal::DeviceId) -> Result<bool, HalError> {
-        Ok(self.with(|s| s.alive))
-    }
-    fn create_io_proc(
-        &mut self,
-        dev: hal::DeviceId,
-        handler: Arc<dyn Handler>,
-    ) -> Result<IoProcId, HalError> {
-        self.with(|s| {
-            if s.fail_create {
-                return Err(FAILED);
-            }
-            s.log.push("create");
-            s.microphone_used |= dev == MICROPHONE;
-            s.switched_off = 0;
-            s.handler = Some(handler);
-            Ok(IoProcId(1))
-        })
-    }
-    fn streams(&mut self, dev: hal::DeviceId, dir: Direction) -> Result<Vec<u32>, HalError> {
-        let streams = self.layout(dev, dir)?.len() as u32;
-        Ok((100..100 + streams).collect())
-    }
-    fn switch_off(
-        &mut self,
-        dev: hal::DeviceId,
-        _: IoProcId,
-        dir: Direction,
-        count: usize,
-    ) -> Result<(), HalError> {
-        assert_eq!(dir == Direction::Output, dev == MICROPHONE);
-        self.with(|s| {
-            s.log.push("switch off");
-            if s.fail_switch_off || count != s.other_layout.len() {
-                return Err(FAILED);
-            }
-            s.switched_off = count;
-            s.switch_offs += 1;
-            Ok(())
-        })
-    }
-    fn start(&mut self, dev: hal::DeviceId, _: IoProcId) -> Result<(), HalError> {
-        let (handler, block) = self.with(|s| {
-            if s.fail_start {
-                return Err(FAILED);
-            }
-            s.log.push("start");
-            s.running = true;
-            let inputs_on = dev == MICROPHONE || s.switched_off < s.other_layout.len();
-            s.prompted |= inputs_on && s.access != MicrophoneAccess::Allowed;
-            let frames = s.oversized.unwrap_or(s.block as usize);
-            Ok((s.handler.clone().unwrap(), frames))
-        })?;
-        let (inputs, outputs) = (
-            self.layout(dev, Direction::Input)?,
-            self.layout(dev, Direction::Output)?,
-        );
-        let stop = Arc::new(AtomicBool::new(false));
-        let (stopping, fake) = (stop.clone(), self.clone());
-        let thread = thread::spawn(move || {
-            let mut at = 0u64;
-            while !stopping.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(1));
-                let (quiet, stall) = fake.with(|s| (s.quiet, s.stall));
-                if stall {
-                    continue;
-                }
-                // Input channel c, counted from 1 over all buffers, holds c plus a small step for each frame.
-                let mut first = 0;
-                let mut recorded: Vec<Vec<f32>> = Vec::new();
-                for width in inputs.iter().map(|w| *w as usize) {
-                    let sample =
-                        |i: usize| (first + i % width + 1) as f32 + (i / width) as f32 / 1024.0;
-                    recorded.push(
-                        (0..width * block)
-                            .map(|i| if quiet { 0.0 } else { sample(i) })
-                            .collect(),
-                    );
-                    first += width;
-                }
-                let mut played: Vec<Vec<f32>> = outputs
-                    .iter()
-                    .map(|w| vec![9.0; *w as usize * block])
-                    .collect();
-                let (mut given, mut wanted) =
-                    (raw(&mut recorded, &inputs), raw(&mut played, &outputs));
-                let unused = if dev == MICROPHONE {
-                    &mut wanted
-                } else {
-                    &mut given
-                };
-                let off = fake.with(|s| s.switched_off);
-                for b in unused.iter_mut().take(off) {
-                    b.data = std::ptr::null_mut();
-                }
-                at += fake.skip.swap(0, Ordering::Relaxed);
-                let time = Stamp {
-                    sample_time: Some(at as f64),
-                    host_ticks: Some(1_000 + at),
-                };
-                // SAFETY: the buffers point into `recorded` and `played`, which nothing else uses during the call.
-                let mut cycle = unsafe {
-                    Cycle {
-                        input: Input::new(&given),
-                        input_time: time,
-                        output: Output::new(&wanted),
-                        output_time: time,
-                    }
-                };
-                handler.io(&mut cycle);
-                at += block as u64;
-                *fake.heard.lock().unwrap() = played.concat();
-            }
-        });
-        *self.run.lock().unwrap() = Some((stop, thread));
-        Ok(())
-    }
-    fn stop(&mut self, _: hal::DeviceId, _: IoProcId) -> Result<(), HalError> {
-        if self.with(|s| s.fail_stop) {
-            return Err(FAILED);
-        }
-        self.with(|s| {
-            s.log.push("stop");
-            s.running = false;
-        });
-        self.halt();
-        Ok(())
-    }
-    fn destroy_io_proc(&mut self, _: hal::DeviceId, _: IoProcId) -> Result<(), HalError> {
-        self.halt();
-        let handler = self.with(|s| {
-            s.log.push("destroy");
-            s.handler.take()
-        });
-        drop(handler);
-        Ok(())
-    }
-    fn add_overload_listener(
-        &mut self,
-        _: hal::DeviceId,
-        count: Arc<AtomicU64>,
-    ) -> Result<ListenerId, HalError> {
-        self.with(|s| {
-            s.log.push("listen");
-            s.overloads = Some(count);
-        });
-        Ok(ListenerId(2))
-    }
-    fn remove_overload_listener(
-        &mut self,
-        _: hal::DeviceId,
-        _: ListenerId,
-    ) -> Result<(), HalError> {
-        self.with(|s| {
-            s.log.push("unlisten");
-            s.overloads = None;
-        });
-        Ok(())
-    }
-}
 
-fn raw(data: &mut [Vec<f32>], layout: &[u32]) -> Vec<RawBuffer> {
-    data.iter_mut()
-        .zip(layout)
-        .map(|(d, c)| RawBuffer {
-            channels: *c,
-            bytes: d.len() as u32 * 4,
-            data: d.as_mut_ptr().cast::<c_void>(),
-        })
-        .collect()
+    /// The rates written to the devices, in order.
+    fn writes(&self) -> Vec<u32> {
+        self.sim
+            .calls()
+            .iter()
+            .filter_map(|c| match c {
+                SimCall::SetRate(_, hz) => Some(*hz),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The speakers' last call's output.
+    fn heard(&self) -> Vec<f32> {
+        self.sim.heard(self.speakers)
+    }
+
+    /// No callback and no overload listener is left registered.
+    fn idle(&self) -> bool {
+        [self.speakers, self.mic]
+            .iter()
+            .all(|d| self.sim.io_procs(*d) == 0 && !self.sim.listening(*d))
+    }
 }
 
 /// Writes 1, 2, 3... on the channels, and keeps the flags it was given.
@@ -450,7 +149,7 @@ fn the_backend_keeps_the_hosts_contract() {
 #[test]
 fn devices_and_channel_names() {
     let fake = Fake::new();
-    fake.with(|s| s.layout = vec![2, 1]);
+    fake.speakers(|d| d.outputs = vec![2, 1]);
     let host = fake.host();
     let devices = host.devices().unwrap();
     assert_eq!(devices.len(), 2);
@@ -493,11 +192,11 @@ fn a_stream_reports_its_latency_and_closes_in_order() {
     );
     stream.close();
     assert_eq!(
-        fake.with(|s| s.log.clone()),
+        fake.log(),
         ["listen", "create", "start", "stop", "destroy", "unlisten"]
     );
     assert!(
-        fake.with(|s| s.writes.is_empty()),
+        fake.writes().is_empty(),
         "a plain open writes nothing to the device"
     );
 }
@@ -512,7 +211,7 @@ fn channels_map_across_the_devices_buffers() {
         (vec![2, 2], 3, vec![1.0, 2.0, 3.0, 0.0]),
     ] {
         let fake = Fake::new();
-        fake.with(|s| s.layout = layout.clone());
+        fake.speakers(|d| d.outputs = layout.clone());
         let mut req = output();
         req.channels = Want::Require(channels);
         let stream = fake.host().open(&req, numbered()).unwrap();
@@ -525,9 +224,7 @@ fn channels_map_across_the_devices_buffers() {
             })
             .flatten()
             .collect();
-        wait("the numbered channels", || {
-            *fake.heard.lock().unwrap() == want
-        });
+        wait("the numbered channels", || fake.heard() == want);
         stream.close();
     }
 }
@@ -541,60 +238,54 @@ fn the_rate_changes_only_when_allowed() {
         fake.host().open(&req, numbered()),
         Err(OpenError::Unsupported { .. })
     ));
-    assert!(fake.with(|s| s.writes.is_empty()));
+    assert!(fake.writes().is_empty());
 
     req.configure = Configure::MayConfigure;
     let stream = fake.host().open(&req, numbered()).unwrap();
     assert_eq!(stream.granted().rate, 44_100);
     stream.close();
-    assert_eq!(fake.with(|s| s.writes.clone()), [44_100.0]);
+    assert_eq!(fake.writes(), [44_100]);
 }
 
 #[test]
 fn a_failed_open_puts_the_rate_back_and_leaves_nothing() {
     for broken in ["rate", "create", "start"] {
         let fake = Fake::new();
-        fake.with(|s| match broken {
-            "rate" => s.stuck_rate = true,
-            "create" => s.fail_create = true,
-            _ => s.fail_start = true,
-        });
+        match broken {
+            "rate" => fake.speakers(|d| d.rate_fixed = true),
+            "create" => fake.sim.fail(SimFailure::CreateIoProc, true),
+            _ => fake.sim.fail(SimFailure::Start, true),
+        }
         let mut req = output();
         req.rate = Want::Require(44_100);
         req.configure = Configure::MayConfigure;
         assert!(fake.host().open(&req, numbered()).is_err(), "{broken}");
-        fake.with(|s| {
-            assert_eq!(s.writes, [44_100.0, 48_000.0], "{broken}");
-            assert!(
-                s.handler.is_none() && s.overloads.is_none(),
-                "{broken}: {:?}",
-                s.log
-            );
-        });
+        assert_eq!(fake.writes(), [44_100, 48_000], "{broken}");
+        assert!(fake.idle(), "{broken}: {:?}", fake.log());
     }
 }
 
 #[test]
 fn refusals() {
-    let refused = |set: fn(&mut Sim), req: &OpenRequest| {
+    let refused = |set: fn(&mut SimDevice), req: &OpenRequest| {
         let fake = Fake::new();
-        fake.with(set);
+        fake.speakers(set);
         fake.host().open(req, numbered()).unwrap_err()
     };
     assert_eq!(
-        refused(|s| s.hog = 1, &output()),
+        refused(|d| d.hog_pid = Some(1), &output()),
         OpenError::Busy { pid: Some(1) }
     );
     assert!(matches!(
-        refused(|s| s.is_f32 = false, &output()),
+        refused(|d| d.float = false, &output()),
         OpenError::Unsupported { .. }
     ));
     assert!(matches!(
-        refused(|s| s.block = 16, &output()),
+        refused(|d| d.block = 16, &output()),
         OpenError::BelowFloor { .. }
     ));
     assert_eq!(
-        refused(|s| s.layout = vec![], &output()),
+        refused(|d| d.outputs = vec![], &output()),
         OpenError::NoDevice
     );
     let mut req = output();
@@ -612,16 +303,16 @@ fn refusals() {
 fn a_lost_or_changed_device_stops_the_stream_and_posts_once() {
     let id = || DeviceId("sim-41".into());
     let cases: [Case; 3] = [
-        (|s| s.alive = false, Event::Lost(id())),
+        (|d| d.alive = false, Event::Lost(id())),
         (
-            |s| s.rate = 44_100.0,
+            |d| d.rate = 44_100,
             Event::Changed {
                 id: id(),
                 what: Change::Rate(44_100),
             },
         ),
         (
-            |s| s.block = 256,
+            |d| d.block = 256,
             Event::Changed {
                 id: id(),
                 what: Change::Period(256),
@@ -634,7 +325,7 @@ fn a_lost_or_changed_device_stops_the_stream_and_posts_once() {
         let (sink, events) = EventSink::channel(8);
         let watch = host.watch(sink).unwrap();
         let stream = host.open(&output(), numbered()).unwrap();
-        fake.with(change);
+        fake.speakers(change);
         assert_eq!(events.recv_timeout(Duration::from_secs(10)).unwrap(), event);
         assert!(stream.is_stopped());
         assert!(
@@ -651,7 +342,8 @@ fn a_new_device_is_posted() {
     let fake = Fake::new();
     let (sink, events) = EventSink::channel(8);
     let _watch = fake.host().watch(sink).unwrap();
-    fake.with(|s| s.extra_device = true);
+    fake.sim
+        .add(SimDevice::output("sim-50", "Another output", 2));
     assert_eq!(
         events.recv_timeout(Duration::from_secs(10)).unwrap(),
         Event::Added(DeviceId("sim-50".into()))
@@ -662,14 +354,7 @@ fn a_new_device_is_posted() {
 fn overloads_are_counted() {
     let fake = Fake::new();
     let stream = fake.host().open(&output(), numbered()).unwrap();
-    let overload = |n| {
-        fake.with(|s| {
-            s.overloads
-                .as_ref()
-                .unwrap()
-                .fetch_add(n, Ordering::Relaxed)
-        })
-    };
+    let overload = |n| fake.sim.overload(fake.speakers, n);
     overload(3);
     wait("three overloads", || stream.counters().read().starved == 3);
     overload(2);
@@ -690,7 +375,7 @@ fn a_skip_in_the_devices_clock_is_flagged() {
         0,
         "a steady clock has no flag"
     );
-    fake.skip.store(64, Ordering::Relaxed);
+    fake.sim.skip(fake.speakers, 64);
     wait("the flag", || {
         flags.load(Ordering::Relaxed) == u64::from(DISCONTINUITY)
     });
@@ -702,7 +387,7 @@ fn a_pause_rests_the_device_and_is_no_skip() {
     let (fake, flags) = (Fake::new(), Arc::new(AtomicU64::new(0)));
     // A long period (4096 frames, 85 ms): a call is late only after 170 ms, which a busy machine's scheduler does not
     // reach, while the pause below lasts longer than that, so a pause counted as late still shows.
-    fake.with(|s| s.block = 4096);
+    fake.speakers(|d| d.block = 4096);
     let stream = fake
         .host()
         .open(&output(), Box::new(Numbered(flags.clone())))
@@ -711,12 +396,12 @@ fn a_pause_rests_the_device_and_is_no_skip() {
     wait("the first frames", || frames() > 0);
     stream.pause().unwrap();
     assert!(
-        fake.run.lock().unwrap().is_none(),
-        "the device's thread has ended"
+        !fake.sim.is_running(fake.speakers),
+        "the device has stopped"
     );
     let at = frames();
     // The device's clock moves on while nothing plays.
-    fake.skip.store(48_000, Ordering::Relaxed);
+    fake.sim.skip(fake.speakers, 48_000);
     thread::sleep(Duration::from_millis(400));
     stream.resume().unwrap();
     wait("frames after the pause", || frames() > at);
@@ -730,18 +415,18 @@ fn a_pause_rests_the_device_and_is_no_skip() {
         0,
         "the pause is not a late call"
     );
-    fake.with(|s| s.fail_start = true);
+    fake.sim.fail(SimFailure::Start, true);
     stream.pause().unwrap();
     assert!(stream.resume().is_err());
     stream.close();
-    assert!(fake.with(|s| s.handler.is_none() && s.overloads.is_none()));
+    assert!(fake.idle());
 }
 
 #[test]
 fn pausing_and_resuming_twice_touch_the_device_once() {
     let fake = Fake::new();
     let stream = fake.host().open(&output(), numbered()).unwrap();
-    let count = |what| fake.with(|s| s.log.iter().filter(|l| **l == what).count());
+    let count = |what| fake.log().iter().filter(|l| **l == what).count();
     stream.resume().unwrap();
     assert_eq!(
         (count("start"), count("stop")),
@@ -759,13 +444,13 @@ fn pausing_and_resuming_twice_touch_the_device_once() {
     stream.resume().unwrap();
     assert_eq!((count("start"), count("stop")), (2, 1));
     // A device that will not stop plays on, and the next pause tries again.
-    fake.with(|s| s.fail_stop = true);
+    fake.sim.fail(SimFailure::Stop, true);
     assert!(stream.pause().is_err());
     let at = stream.counters().read().frames;
     wait("frames after a failed pause", || {
         stream.counters().read().frames > at
     });
-    fake.with(|s| s.fail_stop = false);
+    fake.sim.fail(SimFailure::Stop, false);
     stream.pause().unwrap();
     assert_eq!((count("start"), count("stop")), (2, 2));
     stream.close();
@@ -809,16 +494,14 @@ fn an_input_opens_only_when_the_microphone_is_allowed() {
         (MicrophoneAccess::Restricted, OpenError::Denied),
     ] {
         let fake = Fake::new();
-        fake.with(|s| s.access = access);
+        fake.sim.set_microphone_access(access);
         assert_eq!(fake.host().microphone_access(), Ok(access));
         assert_eq!(fake.host().open(&input(), numbered()).unwrap_err(), error);
-        fake.with(|s| {
-            assert!(
-                !s.microphone_used && s.log.is_empty(),
-                "nothing is opened: {:?}",
-                s.log
-            )
-        });
+        assert!(
+            fake.sim.calls().is_empty(),
+            "nothing is opened: {:?}",
+            fake.log()
+        );
         // Playing needs no microphone.
         fake.host().open(&output(), numbered()).unwrap().close();
     }
@@ -834,7 +517,7 @@ fn an_input_gives_its_channels_times_and_latency() {
         (vec![4], 2, vec![1.0, 2.0]),
     ] {
         let (fake, kept) = (Fake::new(), Recorder::default());
-        fake.with(|s| s.input_layout = layout);
+        fake.mic(|d| d.inputs = layout);
         let mut req = input();
         req.channels = Want::Require(channels);
         let stream = fake.host().open(&req, Box::new(kept.clone())).unwrap();
@@ -870,10 +553,10 @@ fn an_input_gives_its_channels_times_and_latency() {
 
 fn lose_input(oversized: Option<usize>) {
     let (fake, kept) = (Fake::new(), Recorder::default());
-    fake.with(|s| s.oversized = oversized);
+    fake.mic(|d| d.frames_per_call = oversized);
     let stream = fake.host().open(&input(), Box::new(kept.clone())).unwrap();
     wait("a block", || !kept.0.lock().unwrap().is_empty());
-    fake.skip.store(777, Ordering::Relaxed);
+    fake.sim.skip(fake.mic, 777);
     let lost = || {
         kept.0
             .lock()
@@ -922,19 +605,19 @@ fn nothing_is_written_to_an_input_device() {
         fake.host().open(&req, numbered()),
         Err(OpenError::Unsupported { .. })
     ));
-    assert!(fake.with(|s| s.writes.is_empty()));
+    assert!(fake.writes().is_empty());
 }
 
 #[test]
 fn silence_is_counted_from_the_start_and_after_sound_stops() {
     let fake = Fake::new();
-    fake.with(|s| s.quiet = true);
+    fake.mic(|d| d.input_silent = true);
     let stream = fake.host().open(&input(), numbered()).unwrap();
     let silent = || stream.counters().read().input_silent_frames;
     wait("silence from the start", || silent() > 1_000);
-    fake.with(|s| s.quiet = false);
+    fake.mic(|d| d.input_silent = false);
     wait("sound", || silent() == 0);
-    fake.with(|s| s.quiet = true);
+    fake.mic(|d| d.input_silent = true);
     wait("silence after sound", || silent() > 1_000);
     stream.close();
 }
@@ -956,7 +639,7 @@ fn an_input_that_stops_being_called_is_lost_but_a_paused_one_is_not() {
     wait("a call after the pause", || {
         !stream.is_stopped() && stream.counters().read().late == 0
     });
-    fake.with(|s| s.stall = true);
+    fake.mic(|d| d.stalled = true);
     assert_eq!(
         events.recv_timeout(Duration::from_secs(10)).unwrap(),
         Event::Lost(DeviceId("sim-7".into()))
@@ -975,14 +658,19 @@ const REFUSES: [MicrophoneAccess; 3] = [
 fn playing_switches_the_devices_inputs_off() {
     for access in REFUSES {
         let fake = Fake::new();
-        fake.with(|s| (s.access, s.other_layout) = (access, vec![2, 1]));
+        fake.sim.set_microphone_access(access);
+        fake.speakers(|d| d.inputs = vec![2, 1]);
         let stream = fake.host().open(&output(), numbered()).unwrap();
-        wait("sound", || fake.heard.lock().unwrap().contains(&1.0));
+        wait("sound", || fake.heard().contains(&1.0));
         stream.pause().unwrap();
-        // The device changed during the pause.
-        fake.with(|s| (s.other_layout, s.switched_off) = (vec![2, 2, 2], 0));
+        // The device changed during the pause: its new streams are on.
+        fake.speakers(|d| d.inputs = vec![2, 2, 2]);
         stream.resume().unwrap();
-        assert!(fake.with(|s| s.running && s.switched_off == 3 && !s.prompted));
+        assert!(
+            fake.sim.is_running(fake.speakers)
+                && fake.sim.switched_off(fake.speakers) == 3
+                && !fake.sim.microphone_prompted()
+        );
         stream.close();
     }
 }
@@ -990,13 +678,13 @@ fn playing_switches_the_devices_inputs_off() {
 #[test]
 fn an_input_leaves_the_devices_outputs_off() {
     let (fake, kept) = (Fake::new(), Recorder::default());
-    fake.with(|s| s.other_layout = vec![2]);
+    fake.mic(|d| d.outputs = vec![2]);
     let stream = fake.host().open(&input(), Box::new(kept.clone())).unwrap();
     wait("a block", || !kept.0.lock().unwrap().is_empty());
-    assert_eq!(fake.with(|s| s.switched_off), 1);
+    assert_eq!(fake.sim.switched_off(fake.mic), 1);
     stream.close();
     // Outputs that stay on ask nobody for anything, so they do not stop a recording.
-    fake.with(|s| s.fail_switch_off = true);
+    fake.sim.fail(SimFailure::SwitchOff, true);
     fake.host().open(&input(), numbered()).unwrap().close();
 }
 
@@ -1005,24 +693,30 @@ fn a_device_without_the_other_direction_is_told_nothing() {
     let fake = Fake::new();
     fake.host().open(&output(), numbered()).unwrap().close();
     fake.host().open(&input(), numbered()).unwrap().close();
-    assert!(!fake.with(|s| s.log.contains(&"switch off")));
+    assert!(!fake.log().contains(&"switch off"));
 }
 
 #[test]
 fn an_output_plays_even_if_its_inputs_stay_on() {
     for access in REFUSES {
         let fake = Fake::new();
-        fake.with(|s| (s.access, s.other_layout, s.fail_switch_off) = (access, vec![2], true));
+        fake.sim.set_microphone_access(access);
+        fake.speakers(|d| d.inputs = vec![2]);
+        fake.sim.fail(SimFailure::SwitchOff, true);
         let host = fake.host();
         let (sink, events) = EventSink::channel(8);
         let _watch = host.watch(sink).unwrap();
         let stream = host.open(&output(), numbered()).unwrap();
         let told = stream.granted().fallback.clone().unwrap();
         assert!(told.contains("inputs could not be switched off"), "{told}");
-        wait("sound", || fake.heard.lock().unwrap().contains(&1.0));
+        assert!(
+            fake.sim.microphone_prompted(),
+            "on a real Mac, the system would ask"
+        );
+        wait("sound", || fake.heard().contains(&1.0));
         stream.pause().unwrap();
         stream.resume().unwrap();
-        fake.with(|s| s.other_layout = vec![2, 2]);
+        fake.speakers(|d| d.inputs = vec![2, 2]);
         assert!(
             events.recv_timeout(Duration::from_millis(300)).is_err(),
             "told once"
@@ -1035,31 +729,41 @@ fn an_output_plays_even_if_its_inputs_stay_on() {
 #[test]
 fn inputs_that_appear_while_playing_are_switched_off_or_told_once() {
     let fake = Fake::new();
-    fake.with(|s| s.access = MicrophoneAccess::NotAsked);
+    fake.sim.set_microphone_access(MicrophoneAccess::NotAsked);
     let host = fake.host();
     let (sink, events) = EventSink::channel(8);
     let _watch = host.watch(sink).unwrap();
     let stream = host.open(&output(), numbered()).unwrap();
     assert_eq!(stream.granted().fallback, None);
-    fake.with(|s| s.other_layout = vec![2]);
+    fake.speakers(|d| d.inputs = vec![2]);
     wait("the new input to be off", || {
-        fake.with(|s| s.switched_off == 1)
+        fake.sim.switched_off(fake.speakers) == 1
     });
     thread::sleep(Duration::from_millis(300));
-    assert_eq!(fake.with(|s| s.switch_offs), 1, "once for each change");
-    fake.with(|s| (s.other_layout, s.fail_switch_off) = (vec![2, 2], true));
+    assert_eq!(
+        fake.log().iter().filter(|l| **l == "switch off").count(),
+        1,
+        "once for each change"
+    );
+    fake.speakers(|d| d.inputs = vec![2, 2]);
+    fake.sim.fail(SimFailure::SwitchOff, true);
     let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(
         matches!(&event, Event::Changed { what: Change::Other(w), .. } if w.contains("microphone")),
         "{event:?}"
     );
-    fake.with(|s| s.other_layout = vec![2, 2, 2]);
+    assert_eq!(
+        fake.sim.switched_off(fake.speakers),
+        0,
+        "the device's new streams are on"
+    );
+    fake.speakers(|d| d.inputs = vec![2, 2, 2]);
     assert!(
         events.recv_timeout(Duration::from_millis(300)).is_err(),
         "told once"
     );
     assert!(
-        !stream.is_stopped() && fake.with(|s| s.running),
+        !stream.is_stopped() && fake.sim.is_running(fake.speakers),
         "it plays on"
     );
     stream.close();
@@ -1067,25 +771,22 @@ fn inputs_that_appear_while_playing_are_switched_off_or_told_once() {
 
 fn speakers(host: &CoreAudioHost) -> aethergate::DeviceInfo {
     let devices = host.devices().unwrap();
-    devices
-        .into_iter()
-        .find(|d| d.id.0 == format!("sim-{SPEAKERS}"))
-        .unwrap()
+    devices.into_iter().find(|d| d.id.0 == SPEAKERS).unwrap()
 }
 
 #[test]
 fn a_device_says_what_its_sound_comes_out_of() {
     for (terminal, source, want) in [
-        (fourcc(b"spkr"), None, Terminal::Speaker),
-        (fourcc(b"hdph"), Some(fourcc(b"ispk")), Terminal::Headphones),
-        (0, Some(fourcc(b"ispk")), Terminal::Speaker),
-        (0, Some(fourcc(b"hdpn")), Terminal::Headphones),
-        (fourcc(b"hdmi"), None, Terminal::Digital),
-        (0, None, Terminal::Unknown),
-        (fourcc(b"what"), Some(fourcc(b"what")), Terminal::Unknown),
+        (Some(*b"spkr"), None, Terminal::Speaker),
+        (Some(*b"hdph"), Some(*b"ispk"), Terminal::Headphones),
+        (None, Some(*b"ispk"), Terminal::Speaker),
+        (None, Some(*b"hdpn"), Terminal::Headphones),
+        (Some(*b"hdmi"), None, Terminal::Digital),
+        (None, None, Terminal::Unknown),
+        (Some(*b"what"), Some(*b"what"), Terminal::Unknown),
     ] {
         let fake = Fake::new();
-        fake.with(|s| (s.terminal, s.source) = (terminal, source));
+        fake.speakers(|d| (d.output_terminal, d.output_source) = (terminal, source));
         assert_eq!(speakers(&fake.host()).terminal, want);
     }
     let fake = Fake::new();
@@ -1094,7 +795,7 @@ fn a_device_says_what_its_sound_comes_out_of() {
         .devices()
         .unwrap()
         .into_iter()
-        .find(|d| d.id.0 == format!("sim-{MICROPHONE}"));
+        .find(|d| d.id.0 == MICROPHONE);
     assert_eq!(mic.unwrap().terminal, Terminal::Microphone);
 }
 
@@ -1103,9 +804,9 @@ fn another_process_on_a_device_is_seen_but_never_named_and_ours_is_not_counted()
     let fake = Fake::new();
     let host = fake.host();
     assert_eq!(speakers(&host).in_use_elsewhere, Some(false));
-    fake.with(|s| s.elsewhere = true);
+    fake.speakers(|d| d.running_elsewhere = true);
     assert_eq!(speakers(&host).in_use_elsewhere, Some(true));
-    fake.with(|s| s.elsewhere = false);
+    fake.speakers(|d| d.running_elsewhere = false);
     // With a stream of ours open, the device's flag cannot tell ours from another's.
     let stream = host.open(&output(), numbered()).unwrap();
     assert_eq!(speakers(&host).in_use_elsewhere, None);
@@ -1116,12 +817,12 @@ fn another_process_on_a_device_is_seen_but_never_named_and_ours_is_not_counted()
 #[test]
 fn channels_are_named_by_the_device_or_numbered() {
     let fake = Fake::new();
-    fake.with(|s| s.layout = vec![4]);
+    fake.speakers(|d| d.outputs = vec![4]);
     let host = fake.host();
-    let id = DeviceId(format!("sim-{SPEAKERS}"));
+    let id = DeviceId(SPEAKERS.into());
     let names = host.channel_names(&id, Direction::Output).unwrap();
     assert_eq!(names, ["Main L", "Output 2", "Output 3", "Output 4"]);
-    let mic = DeviceId(format!("sim-{MICROPHONE}"));
+    let mic = DeviceId(MICROPHONE.into());
     assert_eq!(
         host.channel_names(&mic, Direction::Input).unwrap(),
         ["Input 1"]
@@ -1175,10 +876,102 @@ fn at_most_takes_the_devices_own_value_or_refuses_above_it() {
         fake.host().open(&req, numbered()),
         Err(OpenError::Unsupported { .. })
     ));
-    assert!(
-        fake.with(|s| s.writes.is_empty()),
-        "nothing is written to the device"
+    assert!(fake.writes().is_empty(), "nothing is written to the device");
+}
+
+/// Events until `want`, or a panic after ten seconds.
+fn until(events: &std::sync::mpsc::Receiver<Event>, want: &Event) {
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(10) {
+        if events.recv_timeout(Duration::from_secs(10)).as_ref() == Ok(want) {
+            return;
+        }
+    }
+    panic!("never posted: {want:?}");
+}
+
+#[test]
+fn a_manual_device_calls_its_stream_only_when_told() {
+    let sim = SimulatedCoreAudio::new(Drive::Manual);
+    let speakers = sim.add(SimDevice::builtin_speakers("speakers"));
+    sim.set_default(Direction::Output, Some(speakers));
+    let stream = CoreAudioHost::simulated(&sim)
+        .open(&output(), numbered())
+        .unwrap();
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(stream.counters().read().frames, 0, "no call untold");
+    // The first call on a new IO thread is the priming call: silence, before the stream's callback runs.
+    assert!(sim.cycle(speakers));
+    assert_eq!(sim.heard(speakers), [0.0; 256]);
+    assert!(sim.cycle(speakers));
+    assert_eq!(sim.heard(speakers), [1.0, 2.0].repeat(128));
+    assert!(stream.counters().read().frames >= 128);
+    stream.close();
+    assert!(!sim.cycle(speakers), "a closed stream is not called");
+}
+
+#[test]
+fn a_named_device_opens_and_an_unplugged_one_is_lost_and_gone() {
+    let fake = Fake::new();
+    let usb = fake
+        .sim
+        .add(SimDevice::output("usb", "Simulated interface", 4));
+    let host = fake.host();
+    let (sink, events) = EventSink::channel(8);
+    let _watch = host.watch(sink).unwrap();
+    let mut req = output();
+    req.device = DeviceChoice::Id(DeviceId("usb".into()));
+    let stream = host.open(&req, numbered()).unwrap();
+    let g = stream.granted();
+    assert_eq!((g.device.0.as_str(), g.channels), ("usb", 4));
+    wait("its sound", || fake.sim.heard(usb).contains(&4.0));
+    assert!(fake.heard().is_empty(), "the default plays nothing");
+    fake.sim.unplug(usb);
+    until(&events, &Event::Lost(DeviceId("usb".into())));
+    assert!(stream.is_stopped());
+    stream.close();
+    let listed = host.devices().unwrap();
+    assert!(listed.iter().all(|d| d.id.0 != "usb"), "{listed:?}");
+}
+
+#[test]
+fn moving_the_default_output_is_posted() {
+    let fake = Fake::new();
+    let usb = fake
+        .sim
+        .add(SimDevice::output("usb", "Simulated interface", 2));
+    let host = fake.host();
+    let (sink, events) = EventSink::channel(8);
+    let _watch = host.watch(sink).unwrap();
+    fake.sim.set_default(Direction::Output, Some(usb));
+    until(
+        &events,
+        &Event::DefaultChanged {
+            direction: Direction::Output,
+        },
     );
+    let default = host
+        .devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.is_default && d.output_channels.is_some());
+    assert_eq!(default.unwrap().id.0, "usb");
+}
+
+#[test]
+fn a_failed_rate_write_refuses_the_open_once() {
+    let fake = Fake::new();
+    let mut req = output();
+    req.rate = Want::Require(44_100);
+    req.configure = Configure::MayConfigure;
+    fake.sim.fail_once(SimFailure::SetRate);
+    assert!(fake.host().open(&req, numbered()).is_err());
+    assert_eq!(fake.speakers(|d| d.rate), 48_000, "the rate did not move");
+    assert!(fake.idle());
+    let stream = fake.host().open(&req, numbered()).unwrap();
+    assert_eq!(stream.granted().rate, 44_100);
+    stream.close();
+    assert_eq!(fake.writes()[0], 44_100);
 }
 
 /// A host alone, and every other test here, loads nothing.
