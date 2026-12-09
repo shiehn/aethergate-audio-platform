@@ -906,6 +906,34 @@ fn at_most_takes_the_devices_own_value_or_refuses_above_it() {
 }
 
 #[test]
+fn each_device_says_which_directions_it_is_the_default_for() {
+    let fake = Fake::new();
+    let mut duplex = SimDevice::output("duplex", "Simulated duplex", 2);
+    duplex.inputs = vec![2];
+    let duplex = fake.sim.add(duplex);
+    let host = fake.host();
+    let by = |id: &str| {
+        host.devices()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id.0 == id)
+            .unwrap()
+    };
+    assert_eq!(by(SPEAKERS).default_for, [Direction::Output]);
+    assert_eq!(by(MICROPHONE).default_for, [Direction::Input]);
+    assert!(by("duplex").default_for.is_empty() && !by("duplex").is_default);
+    fake.sim.set_default(Direction::Output, Some(duplex));
+    // The default output, with inputs, beside another default input: told apart.
+    assert_eq!(by("duplex").default_for, [Direction::Output]);
+    assert_eq!(by(MICROPHONE).default_for, [Direction::Input]);
+    fake.sim.set_default(Direction::Input, Some(duplex));
+    assert_eq!(
+        by("duplex").default_for,
+        [Direction::Output, Direction::Input]
+    );
+}
+
+#[test]
 fn current_reads_the_latency_and_clock_domain_without_opening() {
     let fake = Fake::new();
     let host = fake.host();

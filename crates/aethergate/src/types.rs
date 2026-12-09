@@ -69,6 +69,8 @@ pub struct DeviceInfo {
     pub rates: Vec<u32>,
     /// The host's default device (for at least one direction).
     pub is_default: bool,
+    /// The directions it is the host's default device for (empty: none, or not known per direction).
+    pub default_for: Vec<Direction>,
     /// How it is attached.
     pub transport: Transport,
     /// What its sound comes out of or goes into, for its first direction.
@@ -88,6 +90,7 @@ impl DeviceInfo {
             input_channels: None,
             rates: Vec::new(),
             is_default: false,
+            default_for: Vec::new(),
             transport: Transport::Unknown,
             terminal: Terminal::Unknown,
             in_use_elsewhere: None,

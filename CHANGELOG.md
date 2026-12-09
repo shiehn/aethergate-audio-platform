@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `DeviceInfo::default_for`: the directions a device is the host's default for (CoreAudio and the fake host), so a
+  duplex device that is the default output beside another default input is told apart without opening anything.
 - `DeviceSettings::shared_cycle` and `DeviceSettings::server_mediated`, read without opening (CoreAudio), so an input
   can be probed with `Host::current` and never started.
 - Input facts: `LatencyReport::input_safety_frames`, and `input_device_frames` no longer includes the safety offset (as

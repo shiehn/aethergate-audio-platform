@@ -289,6 +289,12 @@ impl Host for CoreAudioHost {
                 .filter(|&r| offers(&ranges, r))
                 .collect();
             info.is_default = defaults.contains(&Some(dev));
+            info.default_for = DIRECTIONS
+                .iter()
+                .zip(defaults)
+                .filter(|(_, d)| *d == Some(dev))
+                .map(|(dir, _)| *dir)
+                .collect();
             info.transport = hal
                 .transport_type(dev)
                 .map_or(Transport::Unknown, transport);

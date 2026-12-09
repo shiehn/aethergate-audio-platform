@@ -35,6 +35,7 @@ impl Default for Script {
         out.output_channels = Some(2);
         out.rates = vec![44_100, 48_000, 96_000];
         out.is_default = true;
+        out.default_for = vec![Direction::Output];
         out.transport = Transport::Virtual;
         let mut inp = DeviceInfo::new(
             DeviceId("fake-in".into()),
@@ -44,6 +45,7 @@ impl Default for Script {
         inp.input_channels = Some(2);
         inp.rates = vec![44_100, 48_000, 96_000];
         inp.is_default = true;
+        inp.default_for = vec![Direction::Input];
         inp.transport = Transport::Virtual;
         Script {
             devices: vec![out, inp],
