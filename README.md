@@ -9,7 +9,7 @@ part of **Signals & Sorcery**, an ecosystem of Rust audio components for buildin
 and DAWs.
 
 **Status: early code.** The portable device interface, the simulated devices, output on macOS, Linux and Windows, and input on
-macOS are here. The meters are not yet. Nothing is on crates.io, and names may still change.
+macOS and Windows are here. The meters are not yet. Nothing is on crates.io, and names may still change.
 
 **Documentation:** [signalsandsorcery.com/components/aethergate-audio-platform](https://signalsandsorcery.com/components/aethergate-audio-platform/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -19,15 +19,16 @@ macOS are here. The meters are not yet. Nothing is on crates.io, and names may s
 |---|---|
 | [`aethergate`](crates/aethergate) | The interface: devices, opening a stream, the audio callback, counters and events. Two ways to run with no hardware: `FakeHost`, a simulated device, and `Offline`, as fast as the computer allows. No unsafe code |
 | [`aethergate-coreaudio`](crates/aethergate-coreaudio) | Output and input on macOS, on the device's own audio thread: channel names, latency, overload counts, lost devices. Shared access, at the device's own buffer size. An input opens only when the user has already allowed the microphone, and while a device plays, its inputs are switched off |
+| [`aethergate-wasapi`](crates/aethergate-wasapi) | Input on Windows (WASAPI, shared, event-driven), on the stream's own thread: lost frames from the device's own position, an endpoint that disappears or stops delivering. An input opens only when Windows' privacy settings let this app use the microphone; reading them asks the user nothing |
 | [`aethergate-cpal`](crates/aethergate-cpal) | Output on Linux (ALSA, and PulseAudio or PipeWire through it; JACK with the `jack` feature) and Windows (WASAPI, shared), over [cpal](https://github.com/RustAudio/cpal). It notices a sound server that dies, and never hangs on close |
 
 A panic in your callback silences that stream and is counted; it does not take the app down, in a build that unwinds on panic.
 A device that disappears, or that another app changes, stops the stream and posts an event.
 
-**Tested:** every backend runs the same contract checks. CoreAudio and cpal run them against a simulated device. On Linux, cpal also
+**Tested:** every backend runs the same contract checks. CoreAudio, cpal and WASAPI run them against a simulated device. On Linux, cpal also
 runs them against a real JACK server, and it was tried against a real PulseAudio that was killed, stopped and frozen. Calls to the
 real CoreAudio and WASAPI are not covered by automated tests. **Playback has not been tried on a real Mac or Windows device
-yet, and recording on a Mac not on any real device.** On Linux and Windows, playing never opens an input. The portable crate also builds for the web, Android and iOS.
+yet, and recording not on any real device.** On Linux and Windows, playing never opens an input. The portable crate also builds for the web, Android and iOS.
 
 ## Start
 
@@ -128,9 +129,58 @@ fn main() -> Result<(), Box<dyn Error>> {
 On a Mac, use `aethergate_coreaudio::CoreAudioHost` from the `aethergate-coreaudio` crate in place of `CpalHost`. From a clone,
 `cargo run -p aethergate-cpal --example tone` plays it. In a test, use `FakeHost`.
 
+## Record on Windows
+
+```sh
+cargo add aethergate aethergate-wasapi --git https://github.com/shiehn/aethergate-audio-platform
+```
+
+```rust,ignore
+use aethergate::{Direction, Granted, Host, Io, OpenRequest, Process};
+use aethergate_wasapi::{MicrophoneAccess, WasapiHost};
+use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
+use std::{error::Error, thread, time::Duration};
+
+struct Peak(Arc<AtomicU32>);
+
+impl Process for Peak {
+    fn prepare(&mut self, _granted: &Granted) {}
+
+    // On the audio thread: no allocation, lock or system call.
+    fn process(&mut self, io: &mut Io<'_>) {
+        let peak = io.input.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        self.0.fetch_max(peak.to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let host = WasapiHost::new();
+    // Reading the privacy settings shows nothing; Windows never asks a desktop app.
+    if host.microphone_access() == MicrophoneAccess::Denied {
+        println!("the microphone is off for this app: Settings > Privacy & security > Microphone");
+        return Ok(());
+    }
+    let peak = Arc::new(AtomicU32::new(0));
+    let stream = host.open(&OpenRequest::new(Direction::Input), Box::new(Peak(peak.clone())))?;
+    println!("recording at {} Hz", stream.granted().rate);
+    for _ in 0..15 {
+        thread::sleep(Duration::from_millis(200));
+        let level = f32::from_bits(peak.swap(0, Ordering::Relaxed));
+        println!("peak {:5.1} dBFS", 20.0 * level.max(1e-6).log10());
+    }
+    stream.close();
+    Ok(())
+}
+```
+
+The stream gets what Windows runs the microphone at: a `Require` of another rate is refused, a `Prefer` is granted as the
+device's own and said in `Granted::fallback`. A lost or silent stretch shows in `IoTime::lost_frames` and the counters, and an
+unplugged microphone stops the stream with `Event::Lost`. From a clone, `cargo run -p aethergate-wasapi --example levels` runs
+it; it opens the microphone, so Windows shows its indicator.
+
 ## What is planned
 
-- **Input** on Linux and Windows: `aethergate-cpal` can already open an input, but it does not count lost frames yet.
+- **Input** on Linux: `aethergate-cpal` can already open an input, but it does not count lost frames yet.
 - **Web, Android and iOS,** where the page or the system calls you: the callback part without the device part.
 - **Shared-memory meters:** levels another process can read at display rate, with no round trip per frame.
 

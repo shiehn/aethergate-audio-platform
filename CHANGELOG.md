@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `aethergate-wasapi`: input on Windows, shared and event-driven, on the stream's own thread. Lost frames come from the device's
+  own position, and are marked as estimated when Windows flags the timestamps; an endpoint that disappears, fails or stops
+  delivering stops the stream with `Event::Lost`. An input opens only when the privacy settings let the app use the
+  microphone (`WasapiHost::microphone_access` reads them and asks nothing).
 - `DeviceInfo::terminal` (a speaker, headphones, line, digital, a microphone) and `DeviceInfo::in_use_elsewhere` (another process
   runs audio on the device; it never says which), `Want::AtMost` (the device's own value up to a limit), and
   `Host::channel_names`. Backends that cannot tell say `Unknown` or `None`.

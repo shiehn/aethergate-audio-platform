@@ -1,0 +1,44 @@
+[package]
+name = "aethergate-wasapi"
+description = "A WASAPI input backend for aethergate: shared-mode, event-driven capture on Windows, its losses counted, the microphone privacy setting read first"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aethergate.workspace = true
+runecraft-rt.workspace = true
+
+# At aethergate-cpal's own windows version, so a build with both has one copy.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[dev-dependencies]
+# Test builds only: a guard violation exits with its own status instead of aborting.
+runecraft-rt = { workspace = true, features = ["lab-death"] }
+
+# Mutation checks (never in a normal build; RUSTFLAGS in a separate target dir):
+# - mutant_wasapi_privacy_ignored: a denied microphone is opened anyway; the privacy test must fail.
+# - mutant_wasapi_require_rate_ignored: a Require of a rate the endpoint lacks is granted; the contract's negotiation
+#   check must fail.
+# - mutant_wasapi_stall_unchecked: an endpoint that stops delivering is never found; the stall test must fail.
+# - mutant_wasapi_discontinuity_uncounted: a flagged discontinuity is not counted; the loss test must fail.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mutant_wasapi_privacy_ignored)", "cfg(mutant_wasapi_require_rate_ignored)", "cfg(mutant_wasapi_stall_unchecked)", "cfg(mutant_wasapi_discontinuity_uncounted)"] }

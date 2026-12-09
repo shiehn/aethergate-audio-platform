@@ -49,6 +49,10 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo check --workspace --all-targets --locked
+      # The WASAPI crate's Windows module is compiled only here, so it is linted and documented here.
+      - run: cargo clippy -p aethergate-wasapi --all-targets --locked -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc -p aethergate-wasapi --no-deps --locked
+      # The endpoint test skips itself on a runner with no capture endpoint (CI is set).
       - run: cargo test --workspace --locked --no-fail-fast -- --test-threads 2
   portable:
     runs-on: ubuntu-latest

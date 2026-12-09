@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/aethergate", "crates/aethergate-coreaudio", "crates/aethergate-cpal"]
+members = ["crates/aethergate", "crates/aethergate-coreaudio", "crates/aethergate-cpal", "crates/aethergate-wasapi"]
 
 [workspace.package]
 version = "0.1.0"
