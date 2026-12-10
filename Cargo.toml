@@ -12,5 +12,5 @@ publish = false
 
 [workspace.dependencies]
 aethergate = { path = "crates/aethergate" }
-runecraft-core = { git = "https://github.com/shiehn/runecraft-audio-core.git", rev = "040bad2847090877104bc313f960a13284b894fe" }
-runecraft-rt = { git = "https://github.com/shiehn/runecraft-audio-core.git", rev = "040bad2847090877104bc313f960a13284b894fe" }
+runecraft-core = { git = "https://github.com/shiehn/runecraft-audio-core.git", rev = "64423f69c812a82ade1f4c303bdcbc579215fdfc" }
+runecraft-rt = { git = "https://github.com/shiehn/runecraft-audio-core.git", rev = "64423f69c812a82ade1f4c303bdcbc579215fdfc" }
