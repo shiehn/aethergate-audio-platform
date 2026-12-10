@@ -655,7 +655,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "runecraft-core"
 version = "0.4.0"
-source = "git+https://github.com/shiehn/runecraft-audio-core.git?rev=3824d4d6ea7a465934c3a6d16837bbb33346ffb0#3824d4d6ea7a465934c3a6d16837bbb33346ffb0"
+source = "git+https://github.com/shiehn/runecraft-audio-core.git?rev=040bad2847090877104bc313f960a13284b894fe#040bad2847090877104bc313f960a13284b894fe"
 dependencies = [
  "loom",
 ]
@@ -663,7 +663,7 @@ dependencies = [
 [[package]]
 name = "runecraft-rt"
 version = "0.4.0"
-source = "git+https://github.com/shiehn/runecraft-audio-core.git?rev=3824d4d6ea7a465934c3a6d16837bbb33346ffb0#3824d4d6ea7a465934c3a6d16837bbb33346ffb0"
+source = "git+https://github.com/shiehn/runecraft-audio-core.git?rev=040bad2847090877104bc313f960a13284b894fe#040bad2847090877104bc313f960a13284b894fe"
 dependencies = [
  "libc",
  "loom",
