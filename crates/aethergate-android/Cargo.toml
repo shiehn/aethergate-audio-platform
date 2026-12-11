@@ -1,0 +1,12 @@
+[package]
+name = "aethergate-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Android AAudio backend for aethergate with low-latency and screen-off power-saving burst modes."
+
+[dependencies]
+aethergate.workspace = true

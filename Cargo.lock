@@ -11,6 +11,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aethergate-android"
+version = "0.1.0"
+dependencies = [
+ "aethergate",
+]
+
+[[package]]
 name = "aethergate-coreaudio"
 version = "0.1.0"
 dependencies = [
@@ -30,12 +37,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "aethergate-ios"
+version = "0.1.0"
+dependencies = [
+ "aethergate",
+]
+
+[[package]]
 name = "aethergate-wasapi"
 version = "0.1.0"
 dependencies = [
  "aethergate",
  "runecraft-rt",
  "windows",
+]
+
+[[package]]
+name = "aethergate-web"
+version = "0.1.0"
+dependencies = [
+ "aethergate",
 ]
 
 [[package]]

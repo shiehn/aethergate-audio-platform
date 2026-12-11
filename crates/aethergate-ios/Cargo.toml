@@ -1,0 +1,12 @@
+[package]
+name = "aethergate-ios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "iOS RemoteIO AudioUnit + AVAudioSession backend for aethergate, supporting background screen-off playback."
+
+[dependencies]
+aethergate.workspace = true
