@@ -8,6 +8,9 @@
 #![deny(missing_docs)]
 #![deny(clippy::print_stderr, clippy::print_stdout)]
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
 use aethergate::runner::{Runner, RunnerControl};
 use aethergate::{DeviceId, Direction, Granted, IoTime, Process, SampleFormat};
 
@@ -118,6 +121,132 @@ impl WebRunner {
         self.rendered_frames += n as u64;
         n
     }
+
+    /// Renders `frames` and pushes interleaved samples into a lock-free [`SabTransportRing`]
+    /// (`SharedArrayBuffer` mode). Allocates nothing and takes no lock.
+    pub fn render_quantum_to_sab(&mut self, frames: usize, ring: &SabTransportRing) -> usize {
+        let n = self.render_quantum(frames);
+        if n == 0 {
+            return 0;
+        }
+        ring.push_interleaved(&self.interleaved_out[..n * self.channels])
+    }
+
+    /// Renders `frames` and enqueues a pre-allocated slab into [`MessagePortSlabQueue`]
+    /// (`MessagePortTransfer` mode). Returns `false` if no pre-allocated slab is available.
+    pub fn render_quantum_to_message_port(
+        &mut self,
+        frames: usize,
+        queue: &mut MessagePortSlabQueue,
+    ) -> bool {
+        let n = self.render_quantum(frames);
+        if n == 0 {
+            return false;
+        }
+        queue.push_slab(&self.interleaved_out[..n * self.channels])
+    }
+}
+
+/// Lock-free SPSC ring buffer modeling `WebTransportMode::SharedArrayBuffer` (`#![forbid(unsafe_code)]`).
+///
+/// Pre-allocated at setup; `push_interleaved` and `pop_interleaved` allocate nothing and take no locks.
+pub struct SabTransportRing {
+    slots: Vec<AtomicU32>,
+    capacity: usize,
+    write_pos: AtomicUsize,
+    read_pos: AtomicUsize,
+}
+
+impl SabTransportRing {
+    /// Creates a pre-allocated SPSC ring with `capacity` scalar `f32` slots.
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(2);
+        let slots = (0..cap).map(|_| AtomicU32::new(0)).collect();
+        Self {
+            slots,
+            capacity: cap,
+            write_pos: AtomicUsize::new(0),
+            read_pos: AtomicUsize::new(0),
+        }
+    }
+
+    /// Pushes as many interleaved samples as fit without allocating or blocking.
+    pub fn push_interleaved(&self, samples: &[f32]) -> usize {
+        let r = self.read_pos.load(Ordering::Acquire);
+        let mut w = self.write_pos.load(Ordering::Relaxed);
+        let free = self.capacity - 1 - w.wrapping_sub(r);
+        let count = samples.len().min(free);
+        for &s in &samples[..count] {
+            self.slots[w % self.capacity].store(s.to_bits(), Ordering::Relaxed);
+            w = w.wrapping_add(1);
+        }
+        self.write_pos.store(w, Ordering::Release);
+        count
+    }
+
+    /// Pops up to `dst.len()` interleaved samples without allocating or blocking.
+    pub fn pop_interleaved(&self, dst: &mut [f32]) -> usize {
+        let w = self.write_pos.load(Ordering::Acquire);
+        let mut r = self.read_pos.load(Ordering::Relaxed);
+        let avail = w.wrapping_sub(r);
+        let count = dst.len().min(avail);
+        for out in &mut dst[..count] {
+            let bits = self.slots[r % self.capacity].load(Ordering::Relaxed);
+            *out = f32::from_bits(bits);
+            r = r.wrapping_add(1);
+        }
+        self.read_pos.store(r, Ordering::Release);
+        count
+    }
+}
+
+/// Pre-allocated slab pool modeling `WebTransportMode::MessagePortTransfer`.
+///
+/// Once pre-allocated, `push_slab` / `pop_slab` / `recycle_slab` perform zero heap allocations.
+pub struct MessagePortSlabQueue {
+    free: VecDeque<Vec<f32>>,
+    ready: VecDeque<(Vec<f32>, usize)>,
+    slab_capacity: usize,
+}
+
+impl MessagePortSlabQueue {
+    /// Pre-allocates `slab_count` slabs of `slab_capacity` scalar `f32`s each.
+    pub fn new(slab_count: usize, slab_capacity: usize) -> Self {
+        let mut free = VecDeque::with_capacity(slab_count);
+        for _ in 0..slab_count {
+            free.push_back(vec![0.0; slab_capacity]);
+        }
+        Self {
+            free,
+            ready: VecDeque::with_capacity(slab_count),
+            slab_capacity,
+        }
+    }
+
+    /// Copies `samples` into a recycled slab and marks it ready. Returns `false` if pool is exhausted.
+    pub fn push_slab(&mut self, samples: &[f32]) -> bool {
+        if samples.len() > self.slab_capacity {
+            return false;
+        }
+        let Some(mut slab) = self.free.pop_front() else {
+            return false;
+        };
+        slab[..samples.len()].copy_from_slice(samples);
+        self.ready.push_back((slab, samples.len()));
+        true
+    }
+
+    /// Pops the next ready slab and its valid sample count.
+    pub fn pop_slab(&mut self) -> Option<(Vec<f32>, usize)> {
+        self.ready.pop_front()
+    }
+
+    /// Returns a consumed slab to the free pool without freeing or reallocating.
+    pub fn recycle_slab(&mut self, slab: Vec<f32>) {
+        if slab.len() == self.slab_capacity {
+            self.free.push_back(slab);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -147,5 +276,33 @@ mod tests {
         let right = runner.planar_out_channel(1, 128).unwrap();
         assert!(left.iter().all(|&s| (s - 0.25).abs() < 1e-6));
         assert!(right.iter().all(|&s| (s + 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn transport_sab_and_message_port_steady_state_64_quanta() {
+        // 1. SharedArrayBuffer lock-free SPSC ring across 64 x 128-frame stereo quanta
+        let mut runner_sab = WebRunner::new(Box::new(Tone(0.5)), 48_000, 2, 128);
+        let ring = SabTransportRing::new(128 * 2 * 4);
+        let mut popped = vec![0.0f32; 128 * 2];
+        for _ in 0..64 {
+            let pushed = runner_sab.render_quantum_to_sab(128, &ring);
+            assert_eq!(pushed, 256);
+            let got = ring.pop_interleaved(&mut popped);
+            assert_eq!(got, 256);
+            assert!((popped[0] - 0.5).abs() < 1e-6);
+            assert!((popped[1] + 0.5).abs() < 1e-6);
+        }
+
+        // 2. MessagePortTransfer pre-allocated slab recycling across 64 x 128-frame stereo quanta
+        let mut runner_mp = WebRunner::new(Box::new(Tone(0.75)), 48_000, 2, 128);
+        let mut queue = MessagePortSlabQueue::new(4, 128 * 2);
+        for _ in 0..64 {
+            assert!(runner_mp.render_quantum_to_message_port(128, &mut queue));
+            let (slab, len) = queue.pop_slab().unwrap();
+            assert_eq!(len, 256);
+            assert!((slab[0] - 0.75).abs() < 1e-6);
+            assert!((slab[1] + 0.75).abs() < 1e-6);
+            queue.recycle_slab(slab);
+        }
     }
 }
