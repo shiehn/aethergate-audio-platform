@@ -305,4 +305,28 @@ mod tests {
             queue.recycle_slab(slab);
         }
     }
+
+    #[test]
+    fn transport_sab_and_message_port_overflow_and_underrun() {
+        // 1. SabTransportRing underrun returns 0; overflow caps without overwriting unread data.
+        let ring = SabTransportRing::new(16); // usable capacity = 15 samples
+        let mut out = [0.0f32; 8];
+        assert_eq!(ring.pop_interleaved(&mut out), 0);
+
+        let src = [1.0f32; 20];
+        let pushed = ring.push_interleaved(&src);
+        assert_eq!(pushed, 15);
+        assert_eq!(ring.push_interleaved(&[2.0f32; 4]), 0);
+        assert_eq!(ring.pop_interleaved(&mut out), 8);
+        assert!(out.iter().all(|&s| (s - 1.0).abs() < 1e-6));
+
+        // 2. MessagePortSlabQueue underrun returns None; exhaustion returns false cleanly.
+        let mut runner = WebRunner::new(Box::new(Tone(0.25)), 48_000, 2, 128);
+        let mut queue = MessagePortSlabQueue::new(2, 128 * 2);
+        assert!(queue.pop_slab().is_none());
+        assert!(runner.render_quantum_to_message_port(128, &mut queue));
+        assert!(runner.render_quantum_to_message_port(128, &mut queue));
+        // Pool exhausted (3rd push returns false without allocating or panicking)
+        assert!(!runner.render_quantum_to_message_port(128, &mut queue));
+    }
 }
