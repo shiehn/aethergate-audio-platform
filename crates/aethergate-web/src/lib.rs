@@ -329,4 +329,28 @@ mod tests {
         // Pool exhausted (3rd push returns false without allocating or panicking)
         assert!(!runner.render_quantum_to_message_port(128, &mut queue));
     }
+
+    #[test]
+    fn transport_sab_wrapping_across_usize_max_and_capacity_stability() {
+        let mut runner = WebRunner::new(Box::new(Tone(0.5)), 48_000, 2, 128);
+        let cap_in = runner.interleaved_in.capacity();
+        let cap_out = runner.interleaved_out.capacity();
+        let cap_planar = runner.planar_out.capacity();
+
+        // Force write_pos/read_pos right before usize::MAX to verify wraparound arithmetic
+        let ring = SabTransportRing::new(512);
+        ring.write_pos.store(usize::MAX - 100, Ordering::Relaxed);
+        ring.read_pos.store(usize::MAX - 100, Ordering::Relaxed);
+
+        let mut popped = [0.0f32; 256];
+        for _ in 0..8 {
+            assert_eq!(runner.render_quantum_to_sab(128, &ring), 256);
+            assert_eq!(ring.pop_interleaved(&mut popped), 256);
+            assert!((popped[0] - 0.5).abs() < 1e-6);
+            assert!((popped[1] + 0.5).abs() < 1e-6);
+        }
+        assert_eq!(runner.interleaved_in.capacity(), cap_in);
+        assert_eq!(runner.interleaved_out.capacity(), cap_out);
+        assert_eq!(runner.planar_out.capacity(), cap_planar);
+    }
 }
